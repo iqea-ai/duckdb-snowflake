@@ -334,3 +334,24 @@ statement error
 SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', 'a' || chr(0) || 'b');
 ----
 is not supported for Snowflake pushdown
+
+# Snowflake reserved keywords are quoted even when uppercase: a bare ORDER is a
+# syntax error, and a bare NULL is the value, not the column. SCHEMA is only
+# restricted in SHOW commands, so it stays bare.
+
+query I
+SELECT snowflake_render_pushdown_query('DB.SCHEMA.ORDERS', 'ORDER,TRUE,C_CUSTKEY', 'ORDER') = 'SELECT "ORDER", "TRUE", C_CUSTKEY FROM DB.SCHEMA.ORDERS WHERE ("ORDER" = ''test_value'')';
+----
+true
+
+query I
+SELECT snowflake_render_pushdown_query('DB.SCHEMA.TABLE', 'ORDERS,NULL', '') = 'SELECT ORDERS, "NULL" FROM DB.SCHEMA."TABLE"';
+----
+true
+
+# Identifiers with a double quote or mixed case are quoted, inner quotes doubled
+
+query I
+SELECT snowflake_render_pushdown_query('"my""db".S."Mixed.Case"', 'a"b,MiXed', 'a"b') = 'SELECT "a""b", "MiXed" FROM "my""db".S."Mixed.Case" WHERE ("a""b" = ''test_value'')';
+----
+true

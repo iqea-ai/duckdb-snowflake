@@ -17,6 +17,100 @@
 namespace duckdb {
 namespace snowflake {
 
+//! Snowflake's reserved and limited keywords
+//! (https://docs.snowflake.com/en/sql-reference/reserved-keywords), without the
+//! eight whose only restriction is in SHOW commands (ACCOUNT, CONNECTION,
+//! DATABASE, GSCLUSTER, ISSUE, ORGANIZATION, SCHEMA, VIEW). A bare keyword in a
+//! query is a syntax error (ORDER, SELECT, ...) or a value (NULL, TRUE, FALSE)
+//! instead of a column reference.
+static bool IsSnowflakeReservedKeyword(const string &name) {
+	static const case_insensitive_set_t KEYWORDS = {"ALL",
+	                                                "ALTER",
+	                                                "AND",
+	                                                "ANY",
+	                                                "AS",
+	                                                "BETWEEN",
+	                                                "BY",
+	                                                "CASE",
+	                                                "CAST",
+	                                                "CHECK",
+	                                                "COLUMN",
+	                                                "CONNECT",
+	                                                "CONSTRAINT",
+	                                                "CREATE",
+	                                                "CROSS",
+	                                                "CURRENT",
+	                                                "CURRENT_DATE",
+	                                                "CURRENT_TIME",
+	                                                "CURRENT_TIMESTAMP",
+	                                                "CURRENT_USER",
+	                                                "DELETE",
+	                                                "DISTINCT",
+	                                                "DROP",
+	                                                "ELSE",
+	                                                "EXISTS",
+	                                                "FALSE",
+	                                                "FOLLOWING",
+	                                                "FOR",
+	                                                "FROM",
+	                                                "FULL",
+	                                                "GRANT",
+	                                                "GROUP",
+	                                                "HAVING",
+	                                                "ILIKE",
+	                                                "IN",
+	                                                "INCREMENT",
+	                                                "INNER",
+	                                                "INSERT",
+	                                                "INTERSECT",
+	                                                "INTO",
+	                                                "IS",
+	                                                "JOIN",
+	                                                "LATERAL",
+	                                                "LEFT",
+	                                                "LIKE",
+	                                                "LOCALTIME",
+	                                                "LOCALTIMESTAMP",
+	                                                "MINUS",
+	                                                "NATURAL",
+	                                                "NOT",
+	                                                "NULL",
+	                                                "OF",
+	                                                "ON",
+	                                                "OR",
+	                                                "ORDER",
+	                                                "QUALIFY",
+	                                                "REGEXP",
+	                                                "REVOKE",
+	                                                "RIGHT",
+	                                                "RLIKE",
+	                                                "ROW",
+	                                                "ROWS",
+	                                                "SAMPLE",
+	                                                "SELECT",
+	                                                "SET",
+	                                                "SOME",
+	                                                "START",
+	                                                "TABLE",
+	                                                "TABLESAMPLE",
+	                                                "THEN",
+	                                                "TO",
+	                                                "TRIGGER",
+	                                                "TRUE",
+	                                                "TRY_CAST",
+	                                                "UNION",
+	                                                "UNIQUE",
+	                                                "UPDATE",
+	                                                "USING",
+	                                                "VALUES",
+	                                                "WHEN",
+	                                                "WHENEVER",
+	                                                "WHERE",
+	                                                "WINDOW",
+	                                                "WITH"};
+	return KEYWORDS.find(name) != KEYWORDS.end();
+}
+
 string QuoteSnowflakeIdentifier(const string &name) {
 	if (name.empty()) {
 		return name;
@@ -27,7 +121,7 @@ string QuoteSnowflakeIdentifier(const string &name) {
 	auto is_rest_ok = [](char c) {
 		return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$';
 	};
-	bool needs_quotes = !is_first_ok(name[0]);
+	bool needs_quotes = !is_first_ok(name[0]) || IsSnowflakeReservedKeyword(name);
 	for (size_t i = 1; !needs_quotes && i < name.size(); ++i) {
 		if (!is_rest_ok(name[i])) {
 			needs_quotes = true;
