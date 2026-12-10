@@ -78,6 +78,42 @@ SELECT typeof(I), typeof(S), typeof(B) FROM snowflake_query('SELECT 1::INT AS I,
 ----
 DECIMAL(38,0)	VARCHAR	BOOLEAN
 
+# Scalar VARIANTs: a number and a boolean are JSON scalars
+query TTTT
+SELECT typeof(VN), VN::VARCHAR, typeof(VB), VB::VARCHAR FROM snowflake_query('SELECT PARSE_JSON(''42'') AS VN, PARSE_JSON(''true'') AS VB', 'sf_semi_secret');
+----
+JSON	42	JSON	true
+
+# A JSON null is a value, not SQL NULL
+query TTTT
+SELECT VJ IS NULL, VJ::VARCHAR, json_type(VJ), VSQL IS NULL FROM snowflake_query('SELECT PARSE_JSON(''null'') AS VJ, NULL::VARIANT AS VSQL', 'sf_semi_secret');
+----
+false	null	NULL	true
+
+# An empty ARRAY and an empty OBJECT
+query TTITT
+SELECT typeof(EA), EA::VARCHAR, json_array_length(EA), typeof(EO), EO::VARCHAR FROM snowflake_query('SELECT ARRAY_CONSTRUCT() AS EA, OBJECT_CONSTRUCT() AS EO', 'sf_semi_secret');
+----
+JSON	[]	0	JSON	{}
+
+# A value over 1 MB of JSON text arrives whole
+query TIIT
+SELECT typeof(V), length(V::VARCHAR), length(V->>'$'), md5(V->>'$') = md5(repeat('x', 1100000)) FROM snowflake_query('SELECT PARSE_JSON(''"'' || REPEAT(''x'', 1100000) || ''"'') AS V', 'sf_semi_secret');
+----
+JSON	1100002	1100000	true
+
+# Only top-level fields are retagged. The driver sends a structured column as one
+# top-level JSON text, so a VARIANT inside it is part of that JSON, not its own column.
+query TTT
+SELECT typeof(SO), json(SO)::VARCHAR, SO->'a'->>'k' FROM snowflake_query('SELECT OBJECT_CONSTRUCT(''a'', PARSE_JSON(''{"k":1}''))::OBJECT(a VARIANT) AS SO', 'sf_semi_secret');
+----
+JSON	{"a":{"k":1}}	1
+
+query TT
+SELECT typeof(SA), json(SA)::VARCHAR FROM snowflake_query('SELECT ARRAY_CONSTRUCT(PARSE_JSON(''{"k":1}''))::ARRAY(VARIANT) AS SA', 'sf_semi_secret');
+----
+JSON	[{"k":1}]
+
 # --- fixture for the DDL/DML and ATTACH paths ---
 
 statement ok
