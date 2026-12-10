@@ -7,11 +7,20 @@ on:
 
 jobs:
   test-snowflake:
-    name: Test Snowflake Extension
+    name: Test Snowflake Extension (DuckDB ${{ matrix.duckdb_version }})
     runs-on: macos-latest
     permissions:
       contents: read
     if: ${{ vars.SKIP_SNOWFLAKE_TESTS != 'true' }}
+    strategy:
+      fail-fast: false
+      # One at a time: the geometry and timestamp tests CREATE/DROP a fixture
+      # schema in the shared SNOWFLAKE_TEST_WRITE_DATABASE, so two live runs
+      # in parallel would collide.
+      max-parallel: 1
+      matrix:
+        # v2.0.1 is the submodule pin; v2.0.0 is checked out over it below.
+        duckdb_version: [v2.0.1, v2.0.0]
     
     steps:
       - name: Checkout
@@ -20,9 +29,18 @@ jobs:
           fetch-depth: 0
           submodules: true
       
-      # The duckdb submodule pin decides the DuckDB version; do not move it here
-      - name: Show DuckDB version
-        run: git -C duckdb log -1 --oneline
+      # The duckdb submodule pin (v2.0.1) is the primary version. For the
+      # compatibility run, move the submodule checkout (this runner only) to
+      # the older tag.
+      - name: Select DuckDB version
+        run: |
+          PIN="$(git -C duckdb rev-parse HEAD)"
+          if [ "$(git -C duckdb rev-parse "${{ matrix.duckdb_version }}^{commit}" 2>/dev/null)" != "$PIN" ]; then
+            git -C duckdb fetch origin tag "${{ matrix.duckdb_version }}" --no-tags
+            git -C duckdb checkout "${{ matrix.duckdb_version }}"
+          fi
+          git -C duckdb describe --tags --exact-match HEAD || true
+          git -C duckdb log -1 --oneline
       
       - name: Install dependencies
         run: |
@@ -144,7 +162,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: snowflake-test-results
+          name: snowflake-test-results-${{ matrix.duckdb_version }}
           path: |
             *_profile.json
             profile_output.json
