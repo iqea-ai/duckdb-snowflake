@@ -6,6 +6,8 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/arrow/nanoarrow/nanoarrow.h"
 
+#include <cstring>
+
 namespace duckdb {
 
 // Helper function to detect authentication/session-related errors
