@@ -1,4 +1,6 @@
 #include "snowflake_query_builder.hpp"
+
+#include <cmath>
 #include "snowflake_debug.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -7,6 +9,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
@@ -207,16 +210,252 @@ static bool IsColumnSubject(const Expression &expr) {
 	       expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
 }
 
-//! Write a filter constant as SQL. Returns false if it has no Snowflake form.
-static bool RenderConstant(const Value &value, string &out) {
-	out = value.ToSQLString();
+bool SnowflakeLiteralTypeSupported(const LogicalType &type) {
+	if (type.IsJSONType()) {
+		// Snowflake has no JSON type, and it compares VARIANT values, not their text
+		return false;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::SQLNULL:
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::BLOB:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+		return true;
+	default:
+		// TIME_TZ, INTERVAL, UUID, GEOMETRY, nested types, ...: no Snowflake
+		// literal with the same comparison semantics
+		return false;
+	}
+}
+
+//! Quote a string as a Snowflake single-quoted literal.
+static bool QuoteSnowflakeString(const string &str, string &out) {
+	out = "'";
+	for (char ch : str) {
+		if (ch == '\'') {
+			out += ch;
+		}
+		out += ch;
+	}
+	out += "'";
 	return true;
+}
+
+//! Snowflake's DATE, TIME and TIMESTAMP types accept years 1 to 9999
+static bool SnowflakeYearInRange(int32_t year) {
+	return year >= 1 && year <= 9999;
+}
+
+//! "YYYY-MM-DD", or false if the date has no Snowflake form (infinity, BC, year > 9999)
+static bool FormatDate(date_t date, string &out) {
+	if (!Value::IsFinite(date)) {
+		return false;
+	}
+	int32_t year, month, day;
+	Date::Convert(date, year, month, day);
+	if (!SnowflakeYearInRange(year)) {
+		return false;
+	}
+	out = StringUtil::Format("%04d-%02d-%02d", year, month, day);
+	return true;
+}
+
+//! "HH:MI:SS.nnnnnnnnn" for a time of day in nanoseconds. False for 24:00:00,
+//! which DuckDB accepts and Snowflake does not.
+static bool FormatTimeOfDay(int64_t nanos, string &out) {
+	static constexpr int64_t NANOS_PER_SEC = 1000000000LL;
+	if (nanos < 0 || nanos >= 24LL * 60 * 60 * NANOS_PER_SEC) {
+		return false;
+	}
+	auto secs = nanos / NANOS_PER_SEC;
+	out = StringUtil::Format("%02d:%02d:%02d.%09d", int32_t(secs / 3600), int32_t(secs / 60 % 60), int32_t(secs % 60),
+	                         int32_t(nanos % NANOS_PER_SEC));
+	return true;
+}
+
+//! "YYYY-MM-DD HH:MI:SS.nnnnnnnnn" for a timestamp of any DuckDB precision.
+//! TIMESTAMPTZ values are UTC instants, so this is the UTC time.
+static bool FormatTimestamp(const Value &value, string &out) {
+	date_t date;
+	dtime_t time;
+	int32_t extra_nanos = 0;
+	switch (value.type().id()) {
+	case LogicalTypeId::TIMESTAMP_NS: {
+		auto ts = TimestampNSValue::Get(value);
+		if (!Value::IsFinite(ts)) {
+			return false;
+		}
+		Timestamp::Convert(ts, date, time, extra_nanos);
+		break;
+	}
+	case LogicalTypeId::TIMESTAMP_TZ_NS: {
+		auto ts = TimestampTZNSValue::Get(value);
+		if (!Value::IsFinite(ts)) {
+			return false;
+		}
+		timestamp_ns_t utc;
+		utc.value = ts.value;
+		Timestamp::Convert(utc, date, time, extra_nanos);
+		break;
+	}
+	default: {
+		// TIMESTAMP_SEC and TIMESTAMP_MS widen to microseconds without loss
+		timestamp_t ts(value.type().id() == LogicalTypeId::TIMESTAMP_TZ
+		                   ? TimestampTZValue::Get(value).value
+		                   : TimestampValue::Get(value.DefaultCastAs(LogicalType::TIMESTAMP)).value);
+		if (!Value::IsFinite(ts)) {
+			return false;
+		}
+		Timestamp::Convert(ts, date, time);
+		break;
+	}
+	}
+	string date_text, time_text;
+	if (!FormatDate(date, date_text) ||
+	    !FormatTimeOfDay(time.value * Interval::NANOS_PER_MICRO + extra_nanos, time_text)) {
+		return false;
+	}
+	out = date_text + " " + time_text;
+	return true;
+}
+
+bool RenderSnowflakeLiteral(const Value &value, string &out) {
+	auto &type = value.type();
+	if (!SnowflakeLiteralTypeSupported(type)) {
+		return false;
+	}
+	if (value.IsNull()) {
+		out = "NULL";
+		return true;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+		out = BooleanValue::Get(value) ? "TRUE" : "FALSE";
+		return true;
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::DECIMAL:
+		// A bare numeric literal: Snowflake types it as an exact NUMBER(p,s).
+		// DuckDB's DECIMAL width is at most 38, the NUMBER maximum.
+		out = value.ToString();
+		return true;
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UHUGEINT: {
+		// NUMBER holds at most 38 digits; Snowflake rejects a longer literal
+		out = value.ToString();
+		auto digits = out.size() - (out[0] == '-' ? 1 : 0);
+		return digits <= 38;
+	}
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE: {
+		auto dbl = value.GetValue<double>();
+		if (!std::isfinite(dbl)) {
+			return false;
+		}
+		// 17 significant digits round-trip a double exactly
+		out = StringUtil::Format("CAST('%.17g' AS DOUBLE)", dbl);
+		return true;
+	}
+	case LogicalTypeId::VARCHAR:
+		return QuoteSnowflakeString(StringValue::Get(value), out);
+	case LogicalTypeId::BLOB: {
+		// Hex with an explicit format, so BINARY_INPUT_FORMAT does not apply
+		auto &blob = StringValue::Get(value);
+		static const char *HEX = "0123456789ABCDEF";
+		string hex;
+		hex.reserve(blob.size() * 2);
+		for (auto ch : blob) {
+			auto byte = static_cast<uint8_t>(ch);
+			hex += HEX[byte >> 4];
+			hex += HEX[byte & 0x0F];
+		}
+		out = "TO_BINARY('" + hex + "', 'HEX')";
+		return true;
+	}
+	// Dates, times and timestamps use a conversion function with an explicit
+	// format: a CAST would parse with the session's *_INPUT_FORMAT parameters.
+	// Every time has 9 fractional digits, so nanoseconds are kept.
+	case LogicalTypeId::DATE: {
+		string text;
+		if (!FormatDate(DateValue::Get(value), text)) {
+			return false;
+		}
+		out = "TO_DATE('" + text + "', 'YYYY-MM-DD')";
+		return true;
+	}
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS: {
+		int64_t nanos = type.id() == LogicalTypeId::TIME_NS ? value.GetValueUnsafe<dtime_ns_t>().value
+		                                                    : TimeValue::Get(value).value * Interval::NANOS_PER_MICRO;
+		string text;
+		if (!FormatTimeOfDay(nanos, text)) {
+			return false;
+		}
+		out = "TO_TIME('" + text + "', 'HH24:MI:SS.FF9')";
+		return true;
+	}
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_NS: {
+		// A wall-clock time: TIMESTAMP_NTZ, not plain TIMESTAMP, whose meaning
+		// depends on TIMESTAMP_TYPE_MAPPING
+		string text;
+		if (!FormatTimestamp(value, text)) {
+			return false;
+		}
+		out = "TO_TIMESTAMP_NTZ('" + text + "', 'YYYY-MM-DD HH24:MI:SS.FF9')";
+		return true;
+	}
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS: {
+		// An instant: the UTC time with an explicit +00:00 offset. Snowflake
+		// compares TIMESTAMP_TZ and TIMESTAMP_LTZ values as instants, so the
+		// result does not depend on the session TIMEZONE.
+		string text;
+		if (!FormatTimestamp(value, text)) {
+			return false;
+		}
+		out = "TO_TIMESTAMP_TZ('" + text + " +00:00', 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')";
+		return true;
+	}
+	default:
+		return false;
+	}
 }
 
 //! "(column op constant)", or an empty string if the constant has no Snowflake form
 static string MakeComparison(const string &column_sql, ExpressionType type, const Value &value) {
 	string literal;
-	if (!RenderConstant(value, literal)) {
+	if (!RenderSnowflakeLiteral(value, literal)) {
 		return string();
 	}
 	return "(" + column_sql + " " + ExpressionTypeToOperator(type) + " " + literal + ")";
@@ -333,6 +572,11 @@ string SnowflakeQueryBuilder::TransformFilterExpression(const Expression &expr, 
 
 string RenderPushdownQueryForTest(const string &table_name, const string &projection_csv,
                                   const string &filter_eq_column) {
+	return RenderPushdownQueryForTest(table_name, projection_csv, filter_eq_column, Value("test_value"));
+}
+
+string RenderPushdownQueryForTest(const string &table_name, const string &projection_csv,
+                                  const string &filter_eq_column, const Value &filter_value) {
 	vector<string> projection_columns;
 	if (!projection_csv.empty()) {
 		auto parts = StringUtil::Split(projection_csv, ",");
@@ -362,8 +606,16 @@ string RenderPushdownQueryForTest(const string &table_name, const string &projec
 			throw InvalidInputException("RenderPushdownQueryForTest: filter_eq_column '%s' not in projection list",
 			                            filter_eq_column);
 		}
-		filter_set.PushFilter(ProjectionIndex(found), ExpressionFilter::CreateComparisonFilter(
-		                                                  ExpressionType::COMPARE_EQUAL, Value("test_value")));
+		if (filter_value.type().id() == LogicalTypeId::LIST && !filter_value.IsNull()) {
+			auto &child_type = ListType::GetChildType(filter_value.type());
+			auto column = make_uniq<BoundReferenceExpression>(child_type, 0ULL);
+			auto in_expr =
+			    ExpressionFilter::CreateInExpression(std::move(column), ListValue::GetChildren(filter_value));
+			filter_set.PushFilter(ProjectionIndex(found), make_uniq<ExpressionFilter>(std::move(in_expr)));
+		} else {
+			filter_set.PushFilter(ProjectionIndex(found), ExpressionFilter::CreateComparisonFilter(
+			                                                  ExpressionType::COMPARE_EQUAL, filter_value));
+		}
 		filter_ptr = &filter_set;
 	}
 

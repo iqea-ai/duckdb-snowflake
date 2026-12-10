@@ -52,6 +52,17 @@ private:
 //! internal quotes escaped by doubling.
 string QuoteSnowflakeIdentifier(const string &name);
 
+//! True if a filter constant of this type has a Snowflake literal form that
+//! RenderSnowflakeLiteral can write.
+bool SnowflakeLiteralTypeSupported(const LogicalType &type);
+
+//! Write a filter constant as a Snowflake SQL literal. DuckDB's own SQL text
+//! uses DuckDB type names (TIMESTAMPTZ_NS, TIMESTAMP_NS, BLOB) that Snowflake
+//! rejects (issue #80). Returns false if the value has no Snowflake form with
+//! the same meaning (for example infinity, NaN, or a BC date): the filter is
+//! then not pushed.
+bool RenderSnowflakeLiteral(const Value &value, string &out);
+
 //! Test-only: render the SQL that SnowflakeQueryBuilder::BuildQuery would emit
 //! for a given table, projection list (comma-separated), and optional single
 //! equality filter on one of the projected columns. Lets query_builder.test
@@ -59,6 +70,12 @@ string QuoteSnowflakeIdentifier(const string &name);
 //! that has lowercase column names.
 string RenderPushdownQueryForTest(const string &table_name, const string &projection_csv,
                                   const string &filter_eq_column);
+
+//! Test-only: as above, with `filter_value` as the filter constant. A LIST value
+//! is an IN filter on its elements. Throws as BuildQuery does if the filter
+//! cannot be pushed.
+string RenderPushdownQueryForTest(const string &table_name, const string &projection_csv,
+                                  const string &filter_eq_column, const Value &filter_value);
 
 } // namespace snowflake
 } // namespace duckdb

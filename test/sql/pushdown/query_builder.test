@@ -1,5 +1,5 @@
 # name: test/sql/pushdown/query_builder.test
-# description: SnowflakeQueryBuilder identifier quoting (issue #38)
+# description: SnowflakeQueryBuilder identifier quoting (issue #38) and filter literals (issue #80)
 # group: [pushdown]
 
 require snowflake
@@ -62,3 +62,235 @@ query I
 SELECT snowflake_render_pushdown_query('DB.SCHEMA.ORDERS', 'order_id', 'order_id') = 'SELECT "order_id" FROM DB.SCHEMA.ORDERS WHERE ("order_id" = ''test_value'')';
 ----
 true
+
+# Filter constants are written as Snowflake literals, not as DuckDB SQL (issue #80).
+# DuckDB v2.0 reads a TIMESTAMP_LTZ(9) or TIMESTAMP_TZ(9) column as TIMESTAMPTZ_NS and
+# a TIMESTAMP_NTZ(9) column as TIMESTAMP_NS. DuckDB's SQL text for these constants is
+# CAST('...' AS TIMESTAMPTZ_NS), which Snowflake rejects with error 002040.
+# Dates and times use TO_DATE / TO_TIME / TO_TIMESTAMP_* with an explicit format, so
+# the session's *_INPUT_FORMAT parameters do not apply. Every time has 9 fractional
+# digits. A TIMESTAMPTZ constant is an instant: it is written as its UTC time with an
+# explicit +00:00 offset.
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'TS', 'TS', '2026-11-01 06:00:00.123456789+00'::TIMESTAMPTZ_NS);
+----
+SELECT TS FROM DB.S.T WHERE (TS = TO_TIMESTAMP_TZ('2026-11-01 06:00:00.123456789 +00:00', 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM'))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'TS', 'TS', TIMESTAMPTZ '2026-11-01 06:00:00+05:30');
+----
+SELECT TS FROM DB.S.T WHERE (TS = TO_TIMESTAMP_TZ('2026-11-01 00:30:00.000000000 +00:00', 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM'))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'TS', 'TS', '2026-03-30 11:41:30.030000001'::TIMESTAMP_NS);
+----
+SELECT TS FROM DB.S.T WHERE (TS = TO_TIMESTAMP_NTZ('2026-03-30 11:41:30.030000001', 'YYYY-MM-DD HH24:MI:SS.FF9'))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'TS', 'TS', TIMESTAMP '2026-03-30 11:41:30.5');
+----
+SELECT TS FROM DB.S.T WHERE (TS = TO_TIMESTAMP_NTZ('2026-03-30 11:41:30.500000000', 'YYYY-MM-DD HH24:MI:SS.FF9'))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'TS', 'TS', '2025-12-03 22:16:44.153'::TIMESTAMP_MS);
+----
+SELECT TS FROM DB.S.T WHERE (TS = TO_TIMESTAMP_NTZ('2025-12-03 22:16:44.153000000', 'YYYY-MM-DD HH24:MI:SS.FF9'))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'TS', 'TS', '2025-12-03 22:16:44'::TIMESTAMP_S);
+----
+SELECT TS FROM DB.S.T WHERE (TS = TO_TIMESTAMP_NTZ('2025-12-03 22:16:44.000000000', 'YYYY-MM-DD HH24:MI:SS.FF9'))
+
+# Before the epoch, and the first and last years Snowflake accepts
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'TS', 'TS', '1969-12-31 23:59:59.999999999'::TIMESTAMP_NS);
+----
+SELECT TS FROM DB.S.T WHERE (TS = TO_TIMESTAMP_NTZ('1969-12-31 23:59:59.999999999', 'YYYY-MM-DD HH24:MI:SS.FF9'))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'TS', 'TS', TIMESTAMP '0001-01-01 00:00:00');
+----
+SELECT TS FROM DB.S.T WHERE (TS = TO_TIMESTAMP_NTZ('0001-01-01 00:00:00.000000000', 'YYYY-MM-DD HH24:MI:SS.FF9'))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'D', 'D', DATE '9999-12-31');
+----
+SELECT D FROM DB.S.T WHERE (D = TO_DATE('9999-12-31', 'YYYY-MM-DD'))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'T', 'T', TIME '12:34:56.789');
+----
+SELECT T FROM DB.S.T WHERE (T = TO_TIME('12:34:56.789000000', 'HH24:MI:SS.FF9'))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'T', 'T', '23:59:59.999999999'::TIME_NS);
+----
+SELECT T FROM DB.S.T WHERE (T = TO_TIME('23:59:59.999999999', 'HH24:MI:SS.FF9'))
+
+# BLOB is not a Snowflake type: the bytes are written as hex
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'B', 'B', '\x00\x01\xFFa'::BLOB);
+----
+SELECT B FROM DB.S.T WHERE (B = TO_BINARY('0001FF61', 'HEX'))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'B', 'B', ''::BLOB);
+----
+SELECT B FROM DB.S.T WHERE (B = TO_BINARY('', 'HEX'))
+
+# Numbers are bare literals with their exact digits. DOUBLE has 17 significant
+# digits, which round-trip a double.
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', (-711.56)::DECIMAL(12,2));
+----
+SELECT N FROM DB.S.T WHERE (N = -711.56)
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', 12345678901234567890123456789.012345678::DECIMAL(38,9));
+----
+SELECT N FROM DB.S.T WHERE (N = 12345678901234567890123456789.012345678)
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', 99999999999999999999999999999999999999::HUGEINT);
+----
+SELECT N FROM DB.S.T WHERE (N = 99999999999999999999999999999999999999)
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', (-9223372036854775807 - 1)::BIGINT);
+----
+SELECT N FROM DB.S.T WHERE (N = -9223372036854775808)
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', 18446744073709551615::UBIGINT);
+----
+SELECT N FROM DB.S.T WHERE (N = 18446744073709551615)
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'F', 'F', 0.1::DOUBLE);
+----
+SELECT F FROM DB.S.T WHERE (F = CAST('0.10000000000000001' AS DOUBLE))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'F', 'F', 1e300::DOUBLE);
+----
+SELECT F FROM DB.S.T WHERE (F = CAST('1.0000000000000001e+300' AS DOUBLE))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'F', 'F', 0.1::FLOAT);
+----
+SELECT F FROM DB.S.T WHERE (F = CAST('0.10000000149011612' AS DOUBLE))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'F', 'F', false);
+----
+SELECT F FROM DB.S.T WHERE (F = FALSE)
+
+# NULL constants, and an IN list with a NULL: the same rows match in both systems
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', NULL::INTEGER);
+----
+SELECT N FROM DB.S.T WHERE (N = NULL)
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', [1, NULL, 3]);
+----
+SELECT N FROM DB.S.T WHERE ((N = 1) OR (N = NULL) OR (N = 3))
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'TS', 'TS', [TIMESTAMPTZ '2026-01-01 00:00:00+00', TIMESTAMPTZ '2026-01-02 00:00:00+00']);
+----
+SELECT TS FROM DB.S.T WHERE ((TS = TO_TIMESTAMP_TZ('2026-01-01 00:00:00.000000000 +00:00', 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')) OR (TS = TO_TIMESTAMP_TZ('2026-01-02 00:00:00.000000000 +00:00', 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')))
+
+# No Snowflake literal with the same meaning: the filter is not pushed and the
+# query fails, so no row is returned that the filter excludes. Values: infinity,
+# NaN, BC dates, years after 9999, TIME 24:00:00, integers longer than NUMBER(38).
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', 'infinity'::TIMESTAMP);
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', '-infinity'::TIMESTAMPTZ_NS);
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', 'infinity'::DATE);
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', 'nan'::DOUBLE);
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', 'inf'::DOUBLE);
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', DATE '0044-03-15 (BC)');
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', TIMESTAMP '10000-01-01 00:00:00');
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', TIME '24:00:00');
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', 170141183460469231731687303715884105727::HUGEINT);
+----
+is not supported for Snowflake pushdown
+
+# One value with no form makes the whole IN list unpushable
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', [1.0::DOUBLE, 'nan'::DOUBLE]);
+----
+is not supported for Snowflake pushdown
+
+# Types with no Snowflake literal of the same meaning. The ATTACH scan keeps
+# filters on these column types in DuckDB, so they do not reach the builder.
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', TIMETZ '12:00:00+02');
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', INTERVAL 1 DAY);
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', '4ac7a9e9-607c-4c8a-84f3-843f0191e3fd'::UUID);
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', {'a': 1});
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', [1, 2, 3]::INTEGER[3]);
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', [[1]]);
+----
+is not supported for Snowflake pushdown
