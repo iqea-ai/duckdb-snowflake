@@ -121,6 +121,54 @@ jobs:
             echo "SNOWFLAKE_TEST_WRITE_DATABASE not set — geometry/timestamp tests will skip."
           fi
 
+      # Mint a short-lived (~10 min) OAuth access token from the long-lived
+      # refresh token so the OAuth block in snowflake_all_auth_methods.test runs.
+      # Each matrix job mints its own token. If the refresh-token secret is empty
+      # (forks, or not configured yet) nothing is exported and require-env skips
+      # that block. Refresh tokens last at most 90 days: rotate with
+      # scripts/rotate-ci-oauth-token.sh. Secrets come in only through env:;
+      # the response body is never printed.
+      - name: Mint OAuth access token
+        env:
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          CID: ${{ secrets.SNOWFLAKE_OAUTH_CLIENT_ID }}
+          CSECRET: ${{ secrets.SNOWFLAKE_OAUTH_CLIENT_SECRET }}
+          RT: ${{ secrets.SNOWFLAKE_OAUTH_REFRESH_TOKEN }}
+          OAUTH_USER: ${{ secrets.SNOWFLAKE_OAUTH_USER }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RT" ] || [ -z "$SNOWFLAKE_ACCOUNT" ]; then
+            echo "OAuth refresh token or account not set - OAuth tests will skip."
+            exit 0
+          fi
+          # Snowflake wants client id and secret URL-encoded separately before
+          # HTTP basic auth. Pass them to curl on stdin, not on the command line.
+          ENC_ID="$(printf '%s' "$CID" | jq -sRr @uri)"
+          ENC_SECRET="$(printf '%s' "$CSECRET" | jq -sRr @uri)"
+          BODY="$RUNNER_TEMP/oauth_resp.json"
+          HTTP_CODE="$(printf 'user = "%s:%s"\n' "$ENC_ID" "$ENC_SECRET" | \
+            curl -sS -K - -o "$BODY" -w '%{http_code}' \
+              -X POST "https://${SNOWFLAKE_ACCOUNT}.snowflakecomputing.com/oauth/token-request" \
+              --data-urlencode "grant_type=refresh_token" \
+              --data-urlencode "refresh_token=$RT" || true)"
+          TOK="$(jq -r '.access_token // empty' "$BODY" 2>/dev/null || true)"
+          if [ "$HTTP_CODE" != "200" ] || [ -z "$TOK" ]; then
+            echo "OAuth token request failed: HTTP ${HTTP_CODE:-none}"
+            jq -r '"error: \(.error // "n/a")  message: \(.message // .error_description // "n/a")"' "$BODY" 2>/dev/null || true
+            rm -f "$BODY"
+            echo "::error::The OAuth refresh token has probably expired (max 90 days). Run scripts/rotate-ci-oauth-token.sh to rotate it."
+            exit 1
+          fi
+          rm -f "$BODY"
+          echo "::add-mask::$TOK"
+          # The user is exported here, not in the test step's env:, because an
+          # EMPTY var counts as set for require-env and would break forks.
+          {
+            echo "SNOWFLAKE_OAUTH_TOKEN=$TOK"
+            echo "SNOWFLAKE_OAUTH_USER=$OAUTH_USER"
+          } >> "$GITHUB_ENV"
+          echo "OAuth access token minted; OAuth tests will run."
+
       - name: Run Snowflake tests
         env:
           SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
