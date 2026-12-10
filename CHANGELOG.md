@@ -16,9 +16,16 @@ Targets DuckDB **v2.0.0**.
 ### Changed
 - Snowflake `VARIANT` and `OBJECT` columns now arrive as DuckDB `JSON`, like `ARRAY` columns already did, through `snowflake_query()` and `ATTACH`. They used to arrive as `VARCHAR`, so `typeof()` and `DESCRIBE` now report `JSON`; cast with `::VARCHAR` for the old type. The text is Snowflake's own, so numbers inside a `VARIANT` keep every digit ([#78](https://github.com/iqea-ai/duckdb-snowflake/issues/78))
   - The mapping applies to top-level columns only. The extension retags top-level `VARIANT` and `OBJECT` fields of the Arrow schema and does not walk into nested fields. Today the driver sends a structured column such as `OBJECT(a VARIANT)` or `ARRAY(VARIANT)` as one top-level JSON text, so a nested `VARIANT` is part of that JSON. If the driver sends a structured column as a nested Arrow type, a `VARIANT` field inside it is not retagged and keeps the type the driver gives it
+- Pushed filter constants are now written as Snowflake literals instead of DuckDB SQL. Numbers are bare literals (`C_CUSTKEY = 42`, not `CAST(42 AS DECIMAL(38, 0))`); dates, times and timestamps use `TO_DATE`, `TO_TIME`, `TO_TIMESTAMP_NTZ` or `TO_TIMESTAMP_TZ` with an explicit format and 9 fractional digits, so the session `*_INPUT_FORMAT` parameters do not apply; `TIMESTAMPTZ` constants are written as UTC instants with an explicit `+00:00` offset ([#80](https://github.com/iqea-ai/duckdb-snowflake/issues/80))
+- A filter constant with no Snowflake literal of the same meaning (infinity, NaN, a BC date, a year after 9999, `TIME '24:00:00'`, an integer longer than 38 digits, a string with a NUL character) is not pushed; the query fails with the existing "not supported for Snowflake pushdown" error
 
 ### Fixed
 - With `enable_pushdown true`, a filter on an `ARRAY` column of an attached table no longer fails with Snowflake error 002040 `Unsupported data type 'JSON'`. Filters on `JSON` columns now run in DuckDB; filters on other columns of the same query are still pushed ([#78](https://github.com/iqea-ai/duckdb-snowflake/issues/78))
+- With `enable_pushdown true`, a filter on a `TIMESTAMP_LTZ(9)`, `TIMESTAMP_TZ(9)` or `TIMESTAMP_NTZ(9)` column no longer fails with Snowflake error 002040 `Unsupported data type 'TIMESTAMPTZ_NS'` (or `'TIMESTAMP_NS'`). Filters on `BINARY` columns no longer send the DuckDB type name `BLOB` ([#80](https://github.com/iqea-ai/duckdb-snowflake/issues/80))
+- With `enable_pushdown true`, string constants in pushed filters are written as Snowflake string literals
+- With `enable_pushdown true`, filters on `GEOMETRY`, `TIME_TZ`, `INTERVAL`, `UUID` and nested-type columns (such as a `VECTOR` column) now run in DuckDB, like filters on `JSON` columns
+- With `enable_pushdown true`, if the Snowflake query for a scan cannot be built, the scan now fails. It used to run the table query without the filters, and DuckDB does not apply pushed filters again, so the result could include rows the filters exclude
+- Column, schema and table names that are Snowflake reserved keywords (for example `ORDER`) are now quoted in pushdown queries and in the `snowflake_query()` projection wrapper. They used to fail with a syntax error
 
 ## [0.7.0] - 2026-10-21
 
