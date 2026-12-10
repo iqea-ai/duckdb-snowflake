@@ -250,11 +250,16 @@ bool SnowflakeLiteralTypeSupported(const LogicalType &type) {
 	}
 }
 
-//! Quote a string as a Snowflake single-quoted literal.
+//! Quote a string as a Snowflake single-quoted literal. Returns false for a
+//! string with a NUL character: the query text is passed to the driver as a
+//! C string.
 static bool QuoteSnowflakeString(const string &str, string &out) {
 	out = "'";
 	for (char ch : str) {
-		if (ch == '\'') {
+		if (ch == '\0') {
+			return false;
+		}
+		if (ch == '\'' || ch == '\\') {
 			out += ch;
 		}
 		out += ch;

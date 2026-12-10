@@ -294,3 +294,43 @@ statement error
 SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', [[1]]);
 ----
 is not supported for Snowflake pushdown
+
+# String constants are written as Snowflake single-quoted string literals. Newline,
+# unicode and $$ are written unchanged.
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', 'PER\U') = 'SELECT N FROM DB.S.T WHERE (N = ''PER\\U'')';
+----
+true
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', 'ends with \') = 'SELECT N FROM DB.S.T WHERE (N = ''ends with \\'')';
+----
+true
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', 'a\''b') = 'SELECT N FROM DB.S.T WHERE (N = ''a\\''''b'')';
+----
+true
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', 'O''Brien ☃ $$x$$') = 'SELECT N FROM DB.S.T WHERE (N = ''O''''Brien ☃ $$x$$'')';
+----
+true
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', 'line1' || chr(10) || 'line2') = 'SELECT N FROM DB.S.T WHERE (N = ''line1' || chr(10) || 'line2'')';
+----
+true
+
+query I
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'N', 'N', ['x\', NULL]) = 'SELECT N FROM DB.S.T WHERE ((N = ''x\\'') OR (N = NULL))';
+----
+true
+
+# A string with a NUL character is not pushed
+
+statement error
+SELECT snowflake_render_pushdown_filter('DB.S.T', 'X', 'X', 'a' || chr(0) || 'b');
+----
+is not supported for Snowflake pushdown
