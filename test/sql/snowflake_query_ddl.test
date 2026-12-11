@@ -26,12 +26,12 @@ LOAD snowflake;
 statement ok
 CREATE SECRET sf_secret (
     TYPE snowflake,
-    ACCOUNT '${SNOWFLAKE_ACCOUNT}',
-    USER '${SNOWFLAKE_KEYPAIR_USER}',
+    ACCOUNT '{SNOWFLAKE_ACCOUNT}',
+    USER '{SNOWFLAKE_KEYPAIR_USER}',
     AUTH_TYPE 'key_pair',
-    PRIVATE_KEY_FILE '${SNOWFLAKE_PRIVATE_KEY_PATH}',
-    PRIVATE_KEY_PASSWORD '${SNOWFLAKE_PRIVATE_KEY_PASSPHRASE}',
-    DATABASE '${SNOWFLAKE_DATABASE}'
+    PRIVATE_KEY_FILE '{SNOWFLAKE_PRIVATE_KEY_PATH}',
+    PRIVATE_KEY_PASSWORD '{SNOWFLAKE_PRIVATE_KEY_PASSPHRASE}',
+    DATABASE '{SNOWFLAKE_DATABASE}'
 );
 
 # Test 1: DESC TABLE via snowflake_query must not segfault and must return rows
@@ -39,13 +39,13 @@ CREATE SECRET sf_secret (
 # for non-SELECT statements because AdbcStatementExecuteSchema eagerly executed
 # DDL commands, consuming the ADBC statement before ProduceArrowScan could use it.
 query I
-SELECT COUNT(*) > 0 FROM snowflake_query('DESC TABLE ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER', 'sf_secret');
+SELECT COUNT(*) > 0 FROM snowflake_query('DESC TABLE {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER', 'sf_secret');
 ----
 true
 
 # Test 2: SELECT query still works correctly after the fix
 query I
-SELECT COUNT(*) FROM snowflake_query('SELECT C_CUSTKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER LIMIT 5', 'sf_secret');
+SELECT COUNT(*) FROM snowflake_query('SELECT C_CUSTKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER LIMIT 5', 'sf_secret');
 ----
 5
 

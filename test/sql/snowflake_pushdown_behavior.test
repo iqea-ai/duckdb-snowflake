@@ -30,12 +30,12 @@ SELECT snowflake_version()
 statement ok
 CREATE PERSISTENT SECRET IF NOT EXISTS snowflake_pushdown_behavior_test (
     TYPE snowflake,
-    ACCOUNT '${SNOWFLAKE_ACCOUNT}',
-    USER '${SNOWFLAKE_KEYPAIR_USER}',
+    ACCOUNT '{SNOWFLAKE_ACCOUNT}',
+    USER '{SNOWFLAKE_KEYPAIR_USER}',
     AUTH_TYPE 'key_pair',
-    PRIVATE_KEY_FILE '${SNOWFLAKE_PRIVATE_KEY_PATH}',
-    PRIVATE_KEY_PASSWORD '${SNOWFLAKE_PRIVATE_KEY_PASSPHRASE}',
-    DATABASE '${SNOWFLAKE_DATABASE}',
+    PRIVATE_KEY_FILE '{SNOWFLAKE_PRIVATE_KEY_PATH}',
+    PRIVATE_KEY_PASSWORD '{SNOWFLAKE_PRIVATE_KEY_PASSPHRASE}',
+    DATABASE '{SNOWFLAKE_DATABASE}',
     WAREHOUSE 'COMPUTE_WH'
 );
 
@@ -61,7 +61,7 @@ SELECT result FROM snowflake_query(
 # Test 4a: snowflake_query with actual customer data
 query I
 SELECT COUNT(*) = 10 FROM snowflake_query(
-    'SELECT C_CUSTKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY <= 10',
+    'SELECT C_CUSTKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY <= 10',
     'snowflake_pushdown_behavior_test'
 )
 ----
@@ -71,7 +71,7 @@ true
 # All filtering happens server-side, not in outer WHERE clause
 query I
 SELECT COUNT(*) = 1 FROM snowflake_query(
-    'SELECT C_CUSTKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY = 1',
+    'SELECT C_CUSTKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY = 1',
     'snowflake_pushdown_behavior_test'
 )
 ----
@@ -80,7 +80,7 @@ true
 # Test 5a: Multiple filters in SQL string
 query I
 SELECT COUNT(*) > 0 FROM snowflake_query(
-    'SELECT C_CUSTKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY <= 10 AND C_ACCTBAL > 0',
+    'SELECT C_CUSTKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY <= 10 AND C_ACCTBAL > 0',
     'snowflake_pushdown_behavior_test'
 )
 ----
@@ -245,7 +245,7 @@ SELECT COUNT(*) > 0 FROM (
         sf.L_PARTKEY,
         lo.priority
     FROM snowflake_query(
-        'SELECT L_ORDERKEY, L_PARTKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 3',
+        'SELECT L_ORDERKEY, L_PARTKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 3',
         'snowflake_pushdown_behavior_test'
     ) sf
     JOIN local_orders lo ON sf.L_ORDERKEY = lo.order_id
@@ -260,7 +260,7 @@ query I
 SELECT COUNT(*) FROM (
     SELECT sf.L_ORDERKEY
     FROM snowflake_query(
-        'SELECT L_ORDERKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 3',
+        'SELECT L_ORDERKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 3',
         'snowflake_pushdown_behavior_test'
     ) sf
     JOIN local_orders lo ON sf.L_ORDERKEY = lo.order_id
@@ -273,7 +273,7 @@ statement ok
 EXPLAIN 
 SELECT sf.L_ORDERKEY, lo.priority
 FROM snowflake_query(
-    'SELECT L_ORDERKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 3',
+    'SELECT L_ORDERKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 3',
     'snowflake_pushdown_behavior_test'
 ) sf
 JOIN local_orders lo ON sf.L_ORDERKEY = lo.order_id;
@@ -324,7 +324,7 @@ HAVING COUNT(*) > 2000;
 query I
 SELECT COUNT(*) FROM (
     SELECT C_CUSTKEY FROM snowflake_query(
-        'SELECT C_CUSTKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY <= 5',
+        'SELECT C_CUSTKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY <= 5',
         'snowflake_pushdown_behavior_test'
     )
     UNION ALL

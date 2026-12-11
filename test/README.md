@@ -189,3 +189,6 @@ GitHub secrets required:
 - `SNOWFLAKE_USERNAME`
 - `SNOWFLAKE_PASSWORD`
 - `SNOWFLAKE_DATABASE`
+- OAuth (optional): `SNOWFLAKE_OAUTH_USER`, `SNOWFLAKE_OAUTH_CLIENT_ID`,
+  `SNOWFLAKE_OAUTH_CLIENT_SECRET`, `SNOWFLAKE_OAUTH_REFRESH_TOKEN`. The refresh
+  token expires after at most 90 days; rotate with `scripts/rotate-ci-oauth-token.sh`.
