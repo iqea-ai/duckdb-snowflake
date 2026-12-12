@@ -12,18 +12,19 @@ on:
       - '.github/workflows/installer-smoke-test.yml'
   workflow_dispatch:
 
-env:
-  DUCKDB_CLI_VERSION: v2.0.0
-
 jobs:
   unix-installer:
-    name: install-adbc-driver.sh (${{ matrix.os }})
+    name: install-adbc-driver.sh (${{ matrix.os }}, ${{ matrix.duckdb_version }})
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    env:
+      DUCKDB_CLI_VERSION: ${{ matrix.duckdb_version }}
     strategy:
       fail-fast: false
       matrix:
+        duckdb_version: [v2.0.0, v2.0.1]
+        os: [ubuntu-latest, macos-latest]
         include:
           - os: ubuntu-latest
             cli_asset: duckdb-cli-linux-amd64.tar.gz
@@ -66,12 +67,18 @@ jobs:
           echo "OK: $DRIVER ($SIZE bytes, GeoArrow-capable)"
 
   windows-installer:
-    name: install-adbc-driver.bat (windows)
+    name: install-adbc-driver.bat (windows, ${{ matrix.duckdb_version }})
     # windows-latest can schedule ARM64 hosts; the ADBC driver only ships
     # windows_amd64 binaries, so pin to the x64 Server 2022 image.
     runs-on: windows-2022
     permissions:
       contents: read
+    env:
+      DUCKDB_CLI_VERSION: ${{ matrix.duckdb_version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        duckdb_version: [v2.0.0, v2.0.1]
     steps:
       - name: Checkout
         uses: actions/checkout@v4

@@ -89,6 +89,11 @@ GitHub Actions runs:
 - `.github/workflows/test-with-snowflake.yml` — live-Snowflake suite, gated
   on the `SNOWFLAKE_ACCOUNT` secret being available. Skips with a warning if
   the repository variable `SKIP_SNOWFLAKE_TESTS` is set to `true`.
+  The OAuth block of `snowflake_all_auth_methods.test` runs only when the
+  secrets `SNOWFLAKE_OAUTH_USER`, `SNOWFLAKE_OAUTH_CLIENT_ID`,
+  `SNOWFLAKE_OAUTH_CLIENT_SECRET` and `SNOWFLAKE_OAUTH_REFRESH_TOKEN` exist; CI
+  mints an access token per run from the refresh token. Refresh tokens last at
+  most 90 days: run `scripts/rotate-ci-oauth-token.sh --help` to rotate them.
 
 ## Code style
 

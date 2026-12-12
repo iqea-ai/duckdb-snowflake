@@ -1,0 +1,81 @@
+#
+# Early warning: does the NEXT DuckDB release still build and pass the offline tests?
+#
+# Once a week, and on demand, this builds the extension against the tip of DuckDB's release branch (and the
+# matching tip of extension-ci-tools) instead of the pinned submodule commits. The branch tip is what
+# becomes the next release, so a red run here means an upcoming DuckDB breaks snowflake and there is time to
+# fix it BEFORE the release. Linux amd64 only, to keep it cheap. It is not part of the pull-request gate:
+# it tests a moving target, so it can go red with no change on our side.
+#
+name: Next DuckDB build
+on:
+  schedule:
+    - cron: '53 5 * * 1'
+  workflow_dispatch:
+    inputs:
+      report_failure:
+        description: 'Open or update the failure issue if this manual run fails (tests the reporting step)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  # DuckDB release branch to build against. Change this when DuckDB cuts a new release branch
+  # (the same name is used for duckdb/duckdb and duckdb/extension-ci-tools).
+  NEXT_DUCKDB_BRANCH: v2.0-cyanoptera
+
+jobs:
+  build-next-duckdb:
+    name: Build and test against the next DuckDB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
+      - name: Move duckdb and extension-ci-tools to the release branch tips
+        run: |
+          for SUB in duckdb extension-ci-tools; do
+            git -C "$SUB" fetch origin "$NEXT_DUCKDB_BRANCH"
+            git -C "$SUB" checkout FETCH_HEAD
+            echo "$SUB: $(git -C "$SUB" log -1 --oneline)"
+          done
+
+      - name: Build
+        run: make release-build
+
+      # Credential-free, as in test-with-snowflake.yml: no Snowflake secrets are set in this job, so every
+      # test that declares require-env skips and only the offline tests run.
+      - name: Test (offline tests; credentialed tests skip)
+        run: |
+          ./build/release/test/unittest "*snowflake_*"
+          ./build/release/test/unittest "[pushdown]"
+
+      # Scheduled runs, or a manual run that asked for it: reuses one open issue so a multi-week
+      # break does not file one issue per week.
+      - name: Report failure in a GitHub issue
+        if: failure() && (github.event_name == 'schedule' || inputs.report_failure)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          TITLE="Build against next DuckDB is failing"
+          NUMBER="$(gh issue list --state open --search "\"$TITLE\" in:title" --json number,title \
+            --jq "map(select(.title == \"$TITLE\")) | .[0].number // empty")"
+          if [ -n "$NUMBER" ]; then
+            gh issue comment "$NUMBER" --body "Still failing: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --assignee venkata-chikkam --body "The build against the next DuckDB release branch ($NEXT_DUCKDB_BRANCH) failed: $RUN_URL
+
+          An upcoming DuckDB release probably breaks this extension. Fix it before that release ships."
+          fi

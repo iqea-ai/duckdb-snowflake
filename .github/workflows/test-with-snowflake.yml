@@ -7,11 +7,20 @@ on:
 
 jobs:
   test-snowflake:
-    name: Test Snowflake Extension
+    name: Test Snowflake Extension (DuckDB ${{ matrix.duckdb_version }})
     runs-on: macos-latest
     permissions:
       contents: read
     if: ${{ vars.SKIP_SNOWFLAKE_TESTS != 'true' }}
+    strategy:
+      fail-fast: false
+      # One at a time: the geometry and timestamp tests CREATE/DROP a fixture
+      # schema in the shared SNOWFLAKE_TEST_WRITE_DATABASE, so two live runs
+      # in parallel would collide.
+      max-parallel: 1
+      matrix:
+        # v2.0.1 is the submodule pin; v2.0.0 is checked out over it below.
+        duckdb_version: [v2.0.1, v2.0.0]
     
     steps:
       - name: Checkout
@@ -20,9 +29,18 @@ jobs:
           fetch-depth: 0
           submodules: true
       
-      # The duckdb submodule pin decides the DuckDB version; do not move it here
-      - name: Show DuckDB version
-        run: git -C duckdb log -1 --oneline
+      # The duckdb submodule pin (v2.0.1) is the primary version. For the
+      # compatibility run, move the submodule checkout (this runner only) to
+      # the older tag.
+      - name: Select DuckDB version
+        run: |
+          PIN="$(git -C duckdb rev-parse HEAD)"
+          if [ "$(git -C duckdb rev-parse "${{ matrix.duckdb_version }}^{commit}" 2>/dev/null)" != "$PIN" ]; then
+            git -C duckdb fetch origin tag "${{ matrix.duckdb_version }}" --no-tags
+            git -C duckdb checkout "${{ matrix.duckdb_version }}"
+          fi
+          git -C duckdb describe --tags --exact-match HEAD || true
+          git -C duckdb log -1 --oneline
       
       - name: Install dependencies
         run: |
@@ -103,6 +121,54 @@ jobs:
             echo "SNOWFLAKE_TEST_WRITE_DATABASE not set — geometry/timestamp tests will skip."
           fi
 
+      # Mint a short-lived (~10 min) OAuth access token from the long-lived
+      # refresh token so the OAuth block in snowflake_all_auth_methods.test runs.
+      # Each matrix job mints its own token. If the refresh-token secret is empty
+      # (forks, or not configured yet) nothing is exported and require-env skips
+      # that block. Refresh tokens last at most 90 days: rotate with
+      # scripts/rotate-ci-oauth-token.sh. Secrets come in only through env:;
+      # the response body is never printed.
+      - name: Mint OAuth access token
+        env:
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          CID: ${{ secrets.SNOWFLAKE_OAUTH_CLIENT_ID }}
+          CSECRET: ${{ secrets.SNOWFLAKE_OAUTH_CLIENT_SECRET }}
+          RT: ${{ secrets.SNOWFLAKE_OAUTH_REFRESH_TOKEN }}
+          OAUTH_USER: ${{ secrets.SNOWFLAKE_OAUTH_USER }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RT" ] || [ -z "$SNOWFLAKE_ACCOUNT" ]; then
+            echo "OAuth refresh token or account not set - OAuth tests will skip."
+            exit 0
+          fi
+          # Snowflake wants client id and secret URL-encoded separately before
+          # HTTP basic auth. Pass them to curl on stdin, not on the command line.
+          ENC_ID="$(printf '%s' "$CID" | jq -sRr @uri)"
+          ENC_SECRET="$(printf '%s' "$CSECRET" | jq -sRr @uri)"
+          BODY="$RUNNER_TEMP/oauth_resp.json"
+          HTTP_CODE="$(printf 'user = "%s:%s"\n' "$ENC_ID" "$ENC_SECRET" | \
+            curl -sS -K - -o "$BODY" -w '%{http_code}' \
+              -X POST "https://${SNOWFLAKE_ACCOUNT}.snowflakecomputing.com/oauth/token-request" \
+              --data-urlencode "grant_type=refresh_token" \
+              --data-urlencode "refresh_token=$RT" || true)"
+          TOK="$(jq -r '.access_token // empty' "$BODY" 2>/dev/null || true)"
+          if [ "$HTTP_CODE" != "200" ] || [ -z "$TOK" ]; then
+            echo "OAuth token request failed: HTTP ${HTTP_CODE:-none}"
+            jq -r '"error: \(.error // "n/a")  message: \(.message // .error_description // "n/a")"' "$BODY" 2>/dev/null || true
+            rm -f "$BODY"
+            echo "::error::The OAuth refresh token has probably expired (max 90 days). Run scripts/rotate-ci-oauth-token.sh to rotate it."
+            exit 1
+          fi
+          rm -f "$BODY"
+          echo "::add-mask::$TOK"
+          # The user is exported here, not in the test step's env:, because an
+          # EMPTY var counts as set for require-env and would break forks.
+          {
+            echo "SNOWFLAKE_OAUTH_TOKEN=$TOK"
+            echo "SNOWFLAKE_OAUTH_USER=$OAUTH_USER"
+          } >> "$GITHUB_ENV"
+          echo "OAuth access token minted; OAuth tests will run."
+
       - name: Run Snowflake tests
         env:
           SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
@@ -144,7 +210,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: snowflake-test-results
+          name: snowflake-test-results-${{ matrix.duckdb_version }}
           path: |
             *_profile.json
             profile_output.json

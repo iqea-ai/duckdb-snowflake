@@ -1,0 +1,56 @@
+#
+# Is the PUBLISHED extension installable? Installs snowflake from the community registry, exactly as a user
+# does, and loads it. Separate from MainDistributionPipeline on purpose: the registry only serves code that has
+# already merged, so this cannot gate a pull request. It runs daily and on demand.
+#
+# The CLI is deliberately unpinned. The question is whether a user on today's DuckDB can install the extension,
+# so on a DuckDB release day this goes red until the registry builds snowflake for the new version -- which is
+# the signal wanted. LOAD needs no ADBC driver and no credentials: the driver is resolved lazily when a
+# connection opens (src/snowflake_client.cpp), not in LoadInternal.
+#
+name: Registry check
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  registry-install:
+    name: Published extension installs and loads
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Install the latest DuckDB CLI
+        run: |
+          curl -fsSL https://install.duckdb.org | sh
+          echo "$HOME/.duckdb/cli/latest" >> "$GITHUB_PATH"
+
+      - name: Install and load snowflake from the community registry
+        run: |
+          duckdb --version
+          duckdb -c "INSTALL snowflake FROM community; LOAD snowflake;"
+
+      # Scheduled runs only: a manual run must not open issues. Reuses one open issue so a
+      # multi-day outage does not file one issue per day.
+      - name: Report failure in a GitHub issue
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          TITLE="Registry check is failing"
+          NUMBER="$(gh issue list --state open --search "\"$TITLE\" in:title" --json number,title \
+            --jq "map(select(.title == \"$TITLE\")) | .[0].number // empty")"
+          if [ -n "$NUMBER" ]; then
+            gh issue comment "$NUMBER" --body "Still failing: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --assignee venkata-chikkam --body "The scheduled registry check failed: $RUN_URL
+
+          A 404 usually means the community-extensions descriptor \`ref\` needs a bump after a DuckDB release."
+          fi

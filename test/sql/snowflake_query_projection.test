@@ -23,18 +23,18 @@ LOAD snowflake;
 statement ok
 CREATE SECRET sf_proj_secret (
     TYPE snowflake,
-    ACCOUNT '${SNOWFLAKE_ACCOUNT}',
-    USER '${SNOWFLAKE_KEYPAIR_USER}',
+    ACCOUNT '{SNOWFLAKE_ACCOUNT}',
+    USER '{SNOWFLAKE_KEYPAIR_USER}',
     AUTH_TYPE 'key_pair',
-    PRIVATE_KEY_FILE '${SNOWFLAKE_PRIVATE_KEY_PATH}',
-    PRIVATE_KEY_PASSWORD '${SNOWFLAKE_PRIVATE_KEY_PASSPHRASE}',
-    DATABASE '${SNOWFLAKE_DATABASE}',
+    PRIVATE_KEY_FILE '{SNOWFLAKE_PRIVATE_KEY_PATH}',
+    PRIVATE_KEY_PASSWORD '{SNOWFLAKE_PRIVATE_KEY_PASSPHRASE}',
+    DATABASE '{SNOWFLAKE_DATABASE}',
     WAREHOUSE 'COMPUTE_WH'
 );
 
 # Test 1: SELECT * from multi-column query (baseline — always worked)
 query II
-SELECT C_CUSTKEY, C_NAME FROM snowflake_query('SELECT C_CUSTKEY, C_NAME FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER LIMIT 1', 'sf_proj_secret');
+SELECT C_CUSTKEY, C_NAME FROM snowflake_query('SELECT C_CUSTKEY, C_NAME FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER LIMIT 1', 'sf_proj_secret');
 ----
 60001	Customer#000060001
 
@@ -42,20 +42,20 @@ SELECT C_CUSTKEY, C_NAME FROM snowflake_query('SELECT C_CUSTKEY, C_NAME FROM ${S
 # DuckDB prunes all columns for COUNT(*), which triggered index-out-of-bounds
 # in ArrowToDuckDB when projection_pushdown was false
 query I
-SELECT COUNT(*) FROM snowflake_query('SELECT C_CUSTKEY, C_NAME FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER LIMIT 5', 'sf_proj_secret');
+SELECT COUNT(*) FROM snowflake_query('SELECT C_CUSTKEY, C_NAME FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER LIMIT 5', 'sf_proj_secret');
 ----
 5
 
 # Test 3: Single column select from multi-column query (regression — same root cause)
 query I
-SELECT C_CUSTKEY FROM snowflake_query('SELECT C_CUSTKEY, C_NAME, C_ADDRESS FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER LIMIT 2', 'sf_proj_secret');
+SELECT C_CUSTKEY FROM snowflake_query('SELECT C_CUSTKEY, C_NAME, C_ADDRESS FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER LIMIT 2', 'sf_proj_secret');
 ----
 60001
 60002
 
 # Test 4: COUNT(*) > 0 pattern (common usage that triggered the crash)
 query I
-SELECT COUNT(*) > 0 FROM snowflake_query('SELECT C_CUSTKEY, C_NAME FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER LIMIT 5', 'sf_proj_secret');
+SELECT COUNT(*) > 0 FROM snowflake_query('SELECT C_CUSTKEY, C_NAME FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER LIMIT 5', 'sf_proj_secret');
 ----
 true
 
@@ -64,20 +64,20 @@ true
 # (child[0]), but the cached stream returned all columns, so a decimal buffer was
 # decoded as a string.
 query I
-SELECT C_NAME FROM snowflake_query('SELECT C_CUSTKEY, C_NAME, C_ADDRESS FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY = 60001', 'sf_proj_secret');
+SELECT C_NAME FROM snowflake_query('SELECT C_CUSTKEY, C_NAME, C_ADDRESS FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY = 60001', 'sf_proj_secret');
 ----
 Customer#000060001
 
 # Test 6: reordered/skipping projection returns the CORRECT column, not a neighbor.
 # Before the fix this silently returned C_NAME's value in the C_ADDRESS slot.
 query II
-SELECT C_CUSTKEY, C_ADDRESS FROM snowflake_query('SELECT C_CUSTKEY, C_NAME, C_ADDRESS FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY = 60001', 'sf_proj_secret');
+SELECT C_CUSTKEY, C_ADDRESS FROM snowflake_query('SELECT C_CUSTKEY, C_NAME, C_ADDRESS FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY = 60001', 'sf_proj_secret');
 ----
 60001	9Ii4zQn9cX
 
 # Test 7: project the last column only (string), reordered away from position 0
 query I
-SELECT C_ADDRESS FROM snowflake_query('SELECT C_CUSTKEY, C_NAME, C_ADDRESS FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY = 60001', 'sf_proj_secret');
+SELECT C_ADDRESS FROM snowflake_query('SELECT C_CUSTKEY, C_NAME, C_ADDRESS FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.CUSTOMER WHERE C_CUSTKEY = 60001', 'sf_proj_secret');
 ----
 9Ii4zQn9cX
 

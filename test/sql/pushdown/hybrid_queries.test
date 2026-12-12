@@ -22,12 +22,12 @@ LOAD snowflake;
 statement ok
 CREATE SECRET test_secret (
     TYPE snowflake,
-    ACCOUNT '${SNOWFLAKE_ACCOUNT}',
-    USER '${SNOWFLAKE_KEYPAIR_USER}',
+    ACCOUNT '{SNOWFLAKE_ACCOUNT}',
+    USER '{SNOWFLAKE_KEYPAIR_USER}',
     AUTH_TYPE 'key_pair',
-    PRIVATE_KEY_FILE '${SNOWFLAKE_PRIVATE_KEY_PATH}',
-    PRIVATE_KEY_PASSWORD '${SNOWFLAKE_PRIVATE_KEY_PASSPHRASE}',
-    DATABASE '${SNOWFLAKE_DATABASE}'
+    PRIVATE_KEY_FILE '{SNOWFLAKE_PRIVATE_KEY_PATH}',
+    PRIVATE_KEY_PASSWORD '{SNOWFLAKE_PRIVATE_KEY_PASSPHRASE}',
+    DATABASE '{SNOWFLAKE_DATABASE}'
 );
 
 # Enable profiling for hybrid query metrics (json format required for .json output in v1.5+)
@@ -72,7 +72,7 @@ SELECT
     lo.priority,
     lo.amount
 FROM snowflake_query(
-    'SELECT L_ORDERKEY, L_PARTKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 5',
+    'SELECT L_ORDERKEY, L_PARTKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 5',
     'test_secret'
 ) sf
 JOIN local_orders lo ON sf.L_ORDERKEY = lo.order_id
@@ -87,7 +87,7 @@ SELECT COUNT(*) > 0 FROM (
         lo.priority,
         lo.amount
     FROM snowflake_query(
-        'SELECT L_ORDERKEY, L_PARTKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 5',
+        'SELECT L_ORDERKEY, L_PARTKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 5',
         'test_secret'
     ) sf
     JOIN local_orders lo ON sf.L_ORDERKEY = lo.order_id
@@ -111,7 +111,7 @@ FROM (
         lo.priority,
         lo.amount
     FROM snowflake_query(
-        'SELECT L_ORDERKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 5',
+        'SELECT L_ORDERKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 5',
         'test_secret'
     ) sf
     JOIN local_orders lo ON sf.L_ORDERKEY = lo.order_id
@@ -132,7 +132,7 @@ SELECT COUNT(DISTINCT priority) >= 2 FROM (
             lo.priority,
             lo.amount
         FROM snowflake_query(
-            'SELECT L_ORDERKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 5',
+            'SELECT L_ORDERKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 5',
             'test_secret'
         ) sf
         JOIN local_orders lo ON sf.L_ORDERKEY = lo.order_id
@@ -147,7 +147,7 @@ true
 statement ok
 EXPLAIN
 SELECT order_id, 'SNOWFLAKE' as source FROM snowflake_query(
-    'SELECT L_ORDERKEY as order_id FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 3',
+    'SELECT L_ORDERKEY as order_id FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 3',
     'test_secret'
 )
 UNION ALL
@@ -157,7 +157,7 @@ SELECT order_id, 'LOCAL' as source FROM local_orders;
 query I
 SELECT COUNT(DISTINCT source) = 2 FROM (
     SELECT L_ORDERKEY as order_id, 'SNOWFLAKE' as source FROM snowflake_query(
-        'SELECT L_ORDERKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 3',
+        'SELECT L_ORDERKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 3',
         'test_secret'
     )
     UNION ALL
@@ -172,7 +172,7 @@ SELECT COUNT(*) FROM (
     SELECT source, COUNT(*) as cnt
     FROM (
         SELECT L_ORDERKEY as order_id, 'SNOWFLAKE' as source FROM snowflake_query(
-            'SELECT L_ORDERKEY FROM ${SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 3',
+            'SELECT L_ORDERKEY FROM {SNOWFLAKE_DATABASE}.TPCH_SF1.LINEITEM WHERE L_ORDERKEY <= 3',
             'test_secret'
         )
         UNION ALL

@@ -7,13 +7,13 @@
 
 A DuckDB extension for querying Snowflake from DuckDB via the Apache Arrow ADBC Snowflake driver. Data flows between the two systems as Arrow record batches, so result sets stay columnar end-to-end.
 
-**This extension works with DuckDB v2.0.0.**
+**This extension works with DuckDB v2.0.x. CI builds and tests it on v2.0.0 and v2.0.1.**
 
 ## Quick Start
 
-### Get the Latest Extension Build (v2.0.0)
+### Get the Latest Extension Build
 
-Install DuckDB 2.0.0 (or newer) and then install the Snowflake extension directly from the community repository:
+Install DuckDB v2.0.0 or v2.0.1 and then install the Snowflake extension directly from the community repository:
 
 ```sql
 INSTALL snowflake FROM community;
@@ -158,7 +158,7 @@ The extension looks for the driver under the fixed name `libadbc_driver_snowflak
 
 #### Generic Installation Steps - non windows
 
-Replace `<PLATFORM>` with your platform directory and `<ASSET>` with the release asset from the table above:
+Replace `<PLATFORM>` with your platform directory and `<ASSET>` with the release asset from the table above. Replace `<DUCKDB_VERSION>` with the version of the DuckDB you run, for example `v2.0.1`. Get it with `SELECT version();` (or `PRAGMA version;`) in the DuckDB shell. The directory name must match that version exactly:
 
 ```bash
 # 1. Download the release tarball
@@ -167,9 +167,9 @@ curl -L -O https://github.com/adbc-drivers/snowflake/releases/download/go/v1.11.
 # 2. Extract the driver library (libadbc_driver_snowflake.so on Linux, .dylib on macOS)
 tar xzf <ASSET>
 
-# 3. Move to DuckDB extensions directory under the fixed name (DuckDB v2.0.0)
-mkdir -p ~/.duckdb/extensions/v2.0.0/<PLATFORM>
-mv libadbc_driver_snowflake.* ~/.duckdb/extensions/v2.0.0/<PLATFORM>/libadbc_driver_snowflake.so
+# 3. Move to DuckDB extensions directory under the fixed name (DuckDB <DUCKDB_VERSION>)
+mkdir -p ~/.duckdb/extensions/<DUCKDB_VERSION>/<PLATFORM>
+mv libadbc_driver_snowflake.* ~/.duckdb/extensions/<DUCKDB_VERSION>/<PLATFORM>/libadbc_driver_snowflake.so
 
 # 4. Clean up
 rm <ASSET>
@@ -184,9 +184,9 @@ curl -L -O https://github.com/adbc-drivers/snowflake/releases/download/go/v1.11.
 # Extract
 tar xzf snowflake_linux_amd64_v1.11.0.tar.gz
 
-# Install (DuckDB v2.0.0)
-mkdir -p ~/.duckdb/extensions/v2.0.0/linux_amd64
-mv libadbc_driver_snowflake.so ~/.duckdb/extensions/v2.0.0/linux_amd64/
+# Install (DuckDB <DUCKDB_VERSION>)
+mkdir -p ~/.duckdb/extensions/<DUCKDB_VERSION>/linux_amd64
+mv libadbc_driver_snowflake.so ~/.duckdb/extensions/<DUCKDB_VERSION>/linux_amd64/
 
 # Clean up
 rm snowflake_linux_amd64_v1.11.0.tar.gz
@@ -199,9 +199,9 @@ curl -L -O https://github.com/adbc-drivers/snowflake/releases/download/go/v1.11.
 tar -xzf snowflake_windows_amd64_v1.11.0.tar.gz
 del snowflake_windows_amd64_v1.11.0.tar.gz
 
-# Place in DuckDB extensions directory under the fixed name (DuckDB v2.0.0)
-mkdir C:\Users\%USERNAME%\.duckdb\extensions\v2.0.0\windows_amd64
-move libadbc_driver_snowflake.dll C:\Users\%USERNAME%\.duckdb\extensions\v2.0.0\windows_amd64\libadbc_driver_snowflake.so
+# Place in DuckDB extensions directory under the fixed name (DuckDB <DUCKDB_VERSION>)
+mkdir C:\Users\%USERNAME%\.duckdb\extensions\<DUCKDB_VERSION>\windows_amd64
+move libadbc_driver_snowflake.dll C:\Users\%USERNAME%\.duckdb\extensions\<DUCKDB_VERSION>\windows_amd64\libadbc_driver_snowflake.so
 ```
 
 ### Verification
@@ -463,7 +463,7 @@ COPY (
 
 The extension can optimize queries by pushing filters and column selections to Snowflake. **Pushdown is disabled by default** and must be explicitly enabled.
 
-> **Requires DuckDB 1.5.5 build of the Snowflake extension.** Earlier versions of the extension do not include the pushdown planner improvements referenced below.
+> **Requires a current build of the Snowflake extension.** Older builds do not include the pushdown planner improvements referenced below. Run `FORCE INSTALL snowflake FROM community;` to update to the newest build the community registry has for your DuckDB version.
 
 ### Enabling Pushdown
 

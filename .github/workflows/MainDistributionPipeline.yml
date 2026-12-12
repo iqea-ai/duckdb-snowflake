@@ -17,15 +17,25 @@ env:
   # release line go/vX.Y.Z). The apache/arrow-adbc wheels are deprecated and lack
   # GeoArrow GEOGRAPHY/GEOMETRY support (shipped in go/v1.11.0).
   ADBC_DRIVER_VERSION: "1.11.0"
+  # Primary DuckDB version: matches the `duckdb` submodule pin. It gets the
+  # shipped-package and Windows live-query jobs. The build job also compiles
+  # against the older compatibility version (see its matrix).
+  PRIMARY_DUCKDB_VERSION: v2.0.1
 
 jobs:
   duckdb-stable-build:
-    name: Build extension binaries
+    name: Build extension binaries (${{ matrix.duckdb_version }})
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Artifact names embed the DuckDB version
+        # (snowflake-<version>-extension-<arch>), so the runs cannot collide.
+        duckdb_version: [v2.0.0, v2.0.1]
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
     with:
-      duckdb_version: v2.0.0
+      duckdb_version: ${{ matrix.duckdb_version }}
       ci_tools_version: v2.0-cyanoptera
       extension_name: snowflake
       skip_tests: true  # Tests run in separate workflow with Snowflake credentials
@@ -40,7 +50,9 @@ jobs:
       contents: read
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_code_quality.yml@v2.0-cyanoptera
     with:
-      duckdb_version: v2.0.0
+      # Ignored by the reusable workflow (it checks the submodule pin); kept
+      # in step with that pin.
+      duckdb_version: v2.0.1
       ci_tools_version: v2.0-cyanoptera
       extension_name: snowflake
       format_checks: 'format;tidy'
@@ -82,7 +94,7 @@ jobs:
       - name: Download extension artifact
         uses: actions/download-artifact@v4
         with:
-          name: snowflake-v2.0.0-extension-${{ matrix.platform.name }}
+          name: snowflake-${{ env.PRIMARY_DUCKDB_VERSION }}-extension-${{ matrix.platform.name }}
           path: ./extension-artifact
 
       - name: Download ADBC driver
@@ -144,7 +156,7 @@ jobs:
           
           # Create zip archive
           cd package
-          ZIP_FILE="../snowflake-extension-2.0.0-${{ matrix.platform.name }}.zip"
+          ZIP_FILE="../snowflake-extension-2.0.1-${{ matrix.platform.name }}.zip"
           if ! zip -r "$ZIP_FILE" snowflake/; then
             echo "ERROR: Failed to create zip archive"
             exit 1
@@ -153,14 +165,14 @@ jobs:
           
           # Display package info
           echo "Package contents:"
-          unzip -l snowflake-extension-2.0.0-${{ matrix.platform.name }}.zip
+          unzip -l snowflake-extension-2.0.1-${{ matrix.platform.name }}.zip
           echo ""
           echo "Package size:"
-          ls -lh snowflake-extension-2.0.0-${{ matrix.platform.name }}.zip
+          ls -lh snowflake-extension-2.0.1-${{ matrix.platform.name }}.zip
           
       - name: Validate package size
         run: |
-          PACKAGE_FILE="snowflake-extension-2.0.0-${{ matrix.platform.name }}.zip"
+          PACKAGE_FILE="snowflake-extension-2.0.1-${{ matrix.platform.name }}.zip"
           if [ ! -f "$PACKAGE_FILE" ]; then
             echo "ERROR: Package file not found: $PACKAGE_FILE"
             exit 1
@@ -182,8 +194,8 @@ jobs:
       - name: Upload complete package
         uses: actions/upload-artifact@v4
         with:
-          name: snowflake-extension-2.0.0-${{ matrix.platform.name }}
-          path: snowflake-extension-2.0.0-${{ matrix.platform.name }}.zip
+          name: snowflake-extension-2.0.1-${{ matrix.platform.name }}
+          path: snowflake-extension-2.0.1-${{ matrix.platform.name }}.zip
           retention-days: 30
           if-no-files-found: error
 
@@ -208,16 +220,16 @@ jobs:
       - name: Download complete package
         uses: actions/download-artifact@v4
         with:
-          name: snowflake-extension-2.0.0-windows_amd64
+          name: snowflake-extension-2.0.1-windows_amd64
           path: package
 
       - name: Unpack package and DuckDB CLI
         shell: pwsh
         run: |
-          Expand-Archive package\snowflake-extension-2.0.0-windows_amd64.zip -DestinationPath package -Force
+          Expand-Archive package\snowflake-extension-2.0.1-windows_amd64.zip -DestinationPath package -Force
           Get-ChildItem package\snowflake | Format-Table Name, Length
           # v2.0 ships the CLI as duckdb-cli-<platform>.tar.gz (v1.5: duckdb_cli-<platform>.zip)
-          curl.exe -sfL -o duckdb_cli.tar.gz "https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-windows-amd64.tar.gz"
+          curl.exe -sfL -o duckdb_cli.tar.gz "https://github.com/duckdb/duckdb/releases/download/${{ env.PRIMARY_DUCKDB_VERSION }}/duckdb-cli-windows-amd64.tar.gz"
           New-Item -ItemType Directory -Force -Path cli | Out-Null
           tar -xzf duckdb_cli.tar.gz -C cli
           .\cli\duckdb.exe --version
