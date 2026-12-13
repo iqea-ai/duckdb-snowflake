@@ -23,7 +23,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      issues: write
     steps:
       - name: Install the latest DuckDB CLI
         run: |
@@ -35,10 +34,19 @@ jobs:
           duckdb --version
           duckdb -c "INSTALL snowflake FROM community; LOAD snowflake;"
 
-      # Scheduled runs only: a manual run must not open issues. Reuses one open issue so a
-      # multi-day outage does not file one issue per day.
+  # The only job with a token that can write issues. It runs none of the code that the check
+  # downloads or builds, so that code never sees this token.
+  # Scheduled runs only: a manual run must not open issues. Reuses one open issue so a
+  # multi-day outage does not file one issue per day.
+  report-failure:
+    name: Report failure in a GitHub issue
+    needs: registry-install
+    if: always() && needs.registry-install.result == 'failure' && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
       - name: Report failure in a GitHub issue
-        if: failure() && github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
