@@ -77,5 +77,17 @@ string RenderPushdownQueryForTest(const string &table_name, const string &projec
 string RenderPushdownQueryForTest(const string &table_name, const string &projection_csv,
                                   const string &filter_eq_column, const Value &filter_value);
 
+//! Test-only: as above, with several conditions on the one filter column.
+//! `operators[i]` is "=", "<>", "<", "<=", ">", ">=", "IS NULL" or "IS NOT NULL",
+//! and `values[i]` is its constant. The filters have the shapes DuckDB's optimizer
+//! pushes into a scan:
+//! - combine "AND": each condition is a separate table filter on the column, as
+//!   for the range that DuckDB derives from LIKE 'abc%' or starts_with.
+//! - combine "OR": one optional filter over an OR of the conditions, as for an OR
+//!   clause on one column. DuckDB keeps the OR filter above the scan.
+string RenderPushdownFiltersForTest(const string &table_name, const string &projection_csv, const string &filter_column,
+                                    const string &combine, const vector<string> &operators,
+                                    const vector<Value> &values);
+
 } // namespace snowflake
 } // namespace duckdb

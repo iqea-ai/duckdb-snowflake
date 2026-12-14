@@ -355,3 +355,178 @@ query I
 SELECT snowflake_render_pushdown_query('"my""db".S."Mixed.Case"', 'a"b,MiXed', 'a"b') = 'SELECT "a""b", "MiXed" FROM "my""db".S."Mixed.Case" WHERE ("a""b" = ''test_value'')';
 ----
 true
+
+# Prefix range filters. DuckDB pushes LIKE 'abc%', starts_with, prefix and ^@ as two
+# filters on the column, (col >= 'abc') AND (col < 'abd'), and for LIKE 'abc%' and
+# starts_with it does not apply the original filter again. ILIKE pushes a range
+# from the uppercase prefix to the next string after the lowercase prefix.
+# snowflake_render_pushdown_filters with combine 'AND' builds that shape.
+# pushdown_or_prefix_sample_data.test compares the rows against Snowflake.
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'AND', ['>=', '<'], ['UNITED', 'UNITEE']);
+----
+SELECT N FROM DB.S.T WHERE ((N >= 'UNITED') AND (N < 'UNITEE'))
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'AND', ['>=', '<'], ['UNITED', 'unİtee']);
+----
+SELECT N FROM DB.S.T WHERE ((N >= 'UNITED') AND (N < 'unİtee'))
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'AND', ['>=', '<'], ['O''B', 'O''C']) = 'SELECT N FROM DB.S.T WHERE ((N >= ''O''''B'') AND (N < ''O''''C''))';
+----
+true
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'AND', ['>=', '<'], ['~', chr(127)]) = 'SELECT N FROM DB.S.T WHERE ((N >= ''~'') AND (N < ''' || chr(127) || '''))';
+----
+true
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'ORDER', 'ORDER', 'AND', ['>=', '<'], ['a', 'b']);
+----
+SELECT "ORDER" FROM DB.S.T WHERE (("ORDER" >= 'a') AND ("ORDER" < 'b'))
+
+# Equalities on consecutive integers (x = 3 OR x = 4 OR x = 5, or x IN (3, 4, 5))
+# are pushed as a closed range
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'AND', ['>=', '<='], [3, 5]);
+----
+SELECT N FROM DB.S.T WHERE ((N >= 3) AND (N <= 5))
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'D', 'D', 'AND', ['>=', '<'], [DATE '1995-01-01', DATE '1996-01-01']);
+----
+SELECT D FROM DB.S.T WHERE ((D >= TO_DATE('1995-01-01', 'YYYY-MM-DD')) AND (D < TO_DATE('1996-01-01', 'YYYY-MM-DD')))
+
+# Each filter in the range is required: if one bound has no Snowflake form, the
+# query fails and no row is returned that the range excludes
+
+statement error
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'F', 'F', 'AND', ['>=', '<'], [1.0::DOUBLE, 'inf'::DOUBLE]);
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'D', 'D', 'AND', ['>=', '<'], [DATE '2020-01-01', 'infinity'::DATE]);
+----
+is not supported for Snowflake pushdown
+
+statement error
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'AND', ['>=', '<'], ['a', 'b' || chr(0)]);
+----
+is not supported for Snowflake pushdown
+
+# OR filters. DuckDB pushes an OR of comparisons on one column as one optional
+# filter and keeps the OR filter above the scan. snowflake_render_pushdown_filters
+# with combine 'OR' builds that shape.
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'OR', ['=', '>'], [1, 20]);
+----
+SELECT N FROM DB.S.T WHERE ((N = 1) OR (N > 20))
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'OR', ['=', '<'], ['PERU', 'B']);
+----
+SELECT N FROM DB.S.T WHERE ((N = 'PERU') OR (N < 'B'))
+
+# Rendering only: an OR with IS NULL or IS NOT NULL. The optimizer does not send
+# this shape to this scan today. It rewrites x IS [NOT] DISTINCT FROM NULL to
+# x IS [NOT] NULL first, and it pushes an OR only if every part is a comparison,
+# so x = 'PERU' OR x IS NULL stays in a filter above the scan
+# (pushdown_or_prefix_sample_data.test checks this with EXPLAIN).
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'OR', ['=', 'IS NULL'], ['PERU', NULL]);
+----
+SELECT N FROM DB.S.T WHERE ((N = 'PERU') OR (N IS NULL))
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'OR', ['<>', 'IS NOT NULL'], ['PERU', NULL]);
+----
+SELECT N FROM DB.S.T WHERE ((N != 'PERU') OR (N IS NOT NULL))
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'D', 'D', 'OR', ['<', '>='], [DATE '1995-01-01', DATE '1998-01-01']);
+----
+SELECT D FROM DB.S.T WHERE ((D < TO_DATE('1995-01-01', 'YYYY-MM-DD')) OR (D >= TO_DATE('1998-01-01', 'YYYY-MM-DD')))
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'TS', 'TS', 'OR', ['=', '>'], [TIMESTAMPTZ '2026-01-01 00:00:00+00', TIMESTAMPTZ '2026-06-01 12:00:00+02']);
+----
+SELECT TS FROM DB.S.T WHERE ((TS = TO_TIMESTAMP_TZ('2026-01-01 00:00:00.000000000 +00:00', 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')) OR (TS > TO_TIMESTAMP_TZ('2026-06-01 10:00:00.000000000 +00:00', 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')))
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'F', 'F', 'OR', ['<', '>'], [-990.0::DOUBLE, 9990.0::DOUBLE]);
+----
+SELECT F FROM DB.S.T WHERE ((F < CAST('-990' AS DOUBLE)) OR (F > CAST('9990' AS DOUBLE)))
+
+# An optional OR filter with one condition that has no Snowflake form is not pushed.
+# This is not an error: DuckDB applies the OR filter above the scan.
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'F', 'F', 'OR', ['=', '='], [1.0::DOUBLE, 'nan'::DOUBLE]);
+----
+SELECT F FROM DB.S.T
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'OR', ['=', '='], ['a', 'a' || chr(0)]);
+----
+SELECT N FROM DB.S.T
+
+# Invalid helper arguments
+
+statement error
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'XOR', ['='], [1]);
+----
+combine must be 'AND' or 'OR'
+
+statement error
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'AND', ['=', '='], [1]);
+----
+operators and values must be non-empty lists of the same length
+
+statement error
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'AND', ['LIKE'], ['a']);
+----
+unknown operator 'LIKE'
+
+statement error
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'AND', ['='], 1);
+----
+filter_values must be a LIST, not INTEGER
+
+statement error
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'AND', ['='], [1]::INTEGER[1]);
+----
+filter_values must be a LIST, not INTEGER[1]
+
+statement error
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'X', 'AND', ['='], [1]);
+----
+RenderPushdownFiltersForTest: filter_column 'X' not in projection list
+
+# At most 64 conditions, in both combine modes
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'AND', repeat(['>='], 64), range(64)) LIKE 'SELECT N FROM DB.S.T WHERE ((%(N >= 63))';
+----
+true
+
+query I
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'OR', repeat(['='], 64), range(64)) LIKE 'SELECT N FROM DB.S.T WHERE ((N = 0) OR %(N = 63))';
+----
+true
+
+statement error
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'AND', repeat(['>='], 65), range(65));
+----
+at most 64 conditions are supported, got 65
+
+statement error
+SELECT snowflake_render_pushdown_filters('DB.S.T', 'N', 'N', 'OR', repeat(['='], 65), range(65));
+----
+at most 64 conditions are supported, got 65

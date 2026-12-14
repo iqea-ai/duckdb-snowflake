@@ -674,8 +674,7 @@ string RenderPushdownQueryForTest(const string &table_name, const string &projec
 	return RenderPushdownQueryForTest(table_name, projection_csv, filter_eq_column, Value("test_value"));
 }
 
-string RenderPushdownQueryForTest(const string &table_name, const string &projection_csv,
-                                  const string &filter_eq_column, const Value &filter_value) {
+static vector<string> SplitTestProjection(const string &projection_csv) {
 	vector<string> projection_columns;
 	if (!projection_csv.empty()) {
 		auto parts = StringUtil::Split(projection_csv, ",");
@@ -686,25 +685,33 @@ string RenderPushdownQueryForTest(const string &table_name, const string &projec
 			}
 		}
 	}
+	return projection_columns;
+}
+
+//! Position of the filter column in the projection list. `caller` and
+//! `argument` name the test helper and its filter-column argument in errors.
+static idx_t FindTestFilterColumn(const vector<string> &projection_columns, const string &filter_column,
+                                  const string &caller, const string &argument) {
+	if (projection_columns.empty()) {
+		throw InvalidInputException("%s: %s requires a non-empty projection_csv", caller, argument);
+	}
+	for (idx_t i = 0; i < projection_columns.size(); ++i) {
+		if (projection_columns[i] == filter_column) {
+			return i;
+		}
+	}
+	throw InvalidInputException("%s: %s '%s' not in projection list", caller, argument, filter_column);
+}
+
+string RenderPushdownQueryForTest(const string &table_name, const string &projection_csv,
+                                  const string &filter_eq_column, const Value &filter_value) {
+	auto projection_columns = SplitTestProjection(projection_csv);
 
 	TableFilterSet filter_set;
 	TableFilterSet *filter_ptr = nullptr;
 	if (!filter_eq_column.empty()) {
-		if (projection_columns.empty()) {
-			throw InvalidInputException(
-			    "RenderPushdownQueryForTest: filter_eq_column requires a non-empty projection_csv");
-		}
-		idx_t found = projection_columns.size();
-		for (idx_t i = 0; i < projection_columns.size(); ++i) {
-			if (projection_columns[i] == filter_eq_column) {
-				found = i;
-				break;
-			}
-		}
-		if (found == projection_columns.size()) {
-			throw InvalidInputException("RenderPushdownQueryForTest: filter_eq_column '%s' not in projection list",
-			                            filter_eq_column);
-		}
+		idx_t found = FindTestFilterColumn(projection_columns, filter_eq_column, "RenderPushdownQueryForTest",
+		                                   "filter_eq_column");
 		if (filter_value.type().id() == LogicalTypeId::LIST && !filter_value.IsNull()) {
 			auto &child_type = ListType::GetChildType(filter_value.type());
 			auto column = make_uniq<BoundReferenceExpression>(child_type, 0ULL);
@@ -719,6 +726,72 @@ string RenderPushdownQueryForTest(const string &table_name, const string &projec
 	}
 
 	return SnowflakeQueryBuilder::BuildQuery(table_name, projection_columns, filter_ptr, projection_columns);
+}
+
+//! One condition on the filter column, as the optimizer builds it
+static unique_ptr<Expression> MakeTestCondition(const string &op, const Value &value) {
+	if (StringUtil::CIEquals(op, "IS NULL") || StringUtil::CIEquals(op, "IS NOT NULL")) {
+		auto type = StringUtil::CIEquals(op, "IS NULL") ? ExpressionType::OPERATOR_IS_NULL
+		                                                : ExpressionType::OPERATOR_IS_NOT_NULL;
+		return ExpressionFilter::CreateNullCheckExpression(make_uniq<BoundReferenceExpression>(value.type(), 0ULL),
+		                                                   type);
+	}
+	ExpressionType type;
+	if (op == "=") {
+		type = ExpressionType::COMPARE_EQUAL;
+	} else if (op == "<>" || op == "!=") {
+		type = ExpressionType::COMPARE_NOTEQUAL;
+	} else if (op == "<") {
+		type = ExpressionType::COMPARE_LESSTHAN;
+	} else if (op == "<=") {
+		type = ExpressionType::COMPARE_LESSTHANOREQUALTO;
+	} else if (op == ">") {
+		type = ExpressionType::COMPARE_GREATERTHAN;
+	} else if (op == ">=") {
+		type = ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+	} else {
+		throw InvalidInputException("RenderPushdownFiltersForTest: unknown operator '%s'", op);
+	}
+	return std::move(ExpressionFilter::CreateComparisonFilter(type, value)->expr);
+}
+
+string RenderPushdownFiltersForTest(const string &table_name, const string &projection_csv, const string &filter_column,
+                                    const string &combine, const vector<string> &operators,
+                                    const vector<Value> &values) {
+	// PushFilter nests each further filter on the same column one AND level deeper,
+	// and the query builder walks that tree recursively. Limit the list length so a
+	// long list cannot exhaust the stack.
+	static constexpr idx_t MAX_TEST_CONDITIONS = 64;
+	if (operators.size() > MAX_TEST_CONDITIONS || values.size() > MAX_TEST_CONDITIONS) {
+		throw InvalidInputException("RenderPushdownFiltersForTest: at most %llu conditions are supported, got %llu",
+		                            MAX_TEST_CONDITIONS, MaxValue(operators.size(), values.size()));
+	}
+	if (operators.empty() || operators.size() != values.size()) {
+		throw InvalidInputException(
+		    "RenderPushdownFiltersForTest: operators and values must be non-empty lists of the same length");
+	}
+	bool is_or = StringUtil::CIEquals(combine, "OR");
+	if (!is_or && !StringUtil::CIEquals(combine, "AND")) {
+		throw InvalidInputException("RenderPushdownFiltersForTest: combine must be 'AND' or 'OR', not '%s'", combine);
+	}
+	auto projection_columns = SplitTestProjection(projection_csv);
+	auto column = ProjectionIndex(
+	    FindTestFilterColumn(projection_columns, filter_column, "RenderPushdownFiltersForTest", "filter_column"));
+
+	TableFilterSet filter_set;
+	if (is_or) {
+		auto disjunction = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
+		for (idx_t i = 0; i < operators.size(); i++) {
+			disjunction->GetChildrenMutable().push_back(MakeTestCondition(operators[i], values[i]));
+		}
+		filter_set.PushFilter(column, make_uniq<ExpressionFilter>(
+		                                  CreateOptionalFilterExpression(std::move(disjunction), values[0].type())));
+	} else {
+		for (idx_t i = 0; i < operators.size(); i++) {
+			filter_set.PushFilter(column, make_uniq<ExpressionFilter>(MakeTestCondition(operators[i], values[i])));
+		}
+	}
+	return SnowflakeQueryBuilder::BuildQuery(table_name, projection_columns, &filter_set, projection_columns);
 }
 
 } // namespace snowflake
