@@ -1,0 +1,87 @@
+# name: test/sql/pushdown/pushdown_unbuildable_query.test
+# description: A scan whose pushdown query cannot be built fails instead of running without the filters
+# group: [pushdown]
+
+#
+# Read-only: needs only SNOWFLAKE_SAMPLE_DATA (SNOWFLAKE_DATABASE).
+#
+# DuckDB removes a pushed filter from its plan and does not apply it again. If
+# SnowflakeArrowStreamFactory::UpdatePushdownParameters cannot build the pushdown
+# query, the scan must fail. It must not run "SELECT * FROM table", which returns
+# the rows that the filters exclude. UpdatePushdownParameters has two error paths:
+# - NotImplementedException from the query builder (a filter that cannot be
+#   written as Snowflake SQL) passes through unchanged.
+# - Any other exception becomes an IOException "Snowflake pushdown could not build
+#   the query for ...".
+#
+# Only a scan of an attached Snowflake table calls UpdatePushdownParameters, and
+# that scan needs a connection: the catalog reads the table list and the column
+# types from Snowflake. The test helpers snowflake_render_pushdown_query and
+# snowflake_render_pushdown_filter call the query builder directly, so they do not
+# reach either path. With a connection, SQL also cannot reach the IOException path:
+# the other exceptions are raised only for a base query with no FROM, an empty table
+# name, a filter column index outside the column list, or a filter that is not an
+# ExpressionFilter. The base query of a catalog table is always
+# SELECT * FROM database.schema.table, and DuckDB's planner gives none of the others. This test therefore covers the
+# NotImplementedException path on a live scan: the query fails, and no rows are
+# returned. query_builder.test covers the same filters offline.
+
+require snowflake
+
+require-env SNOWFLAKE_ACCOUNT
+
+require-env SNOWFLAKE_KEYPAIR_USER
+
+require-env SNOWFLAKE_PRIVATE_KEY_PATH
+
+require-env SNOWFLAKE_PRIVATE_KEY_PASSPHRASE
+
+require-env SNOWFLAKE_DATABASE
+
+statement ok
+CREATE SECRET sf_unbuildable (
+    TYPE snowflake,
+    ACCOUNT '{SNOWFLAKE_ACCOUNT}',
+    USER '{SNOWFLAKE_KEYPAIR_USER}',
+    AUTH_TYPE 'key_pair',
+    PRIVATE_KEY_FILE '{SNOWFLAKE_PRIVATE_KEY_PATH}',
+    PRIVATE_KEY_PASSWORD '{SNOWFLAKE_PRIVATE_KEY_PASSPHRASE}',
+    DATABASE '{SNOWFLAKE_DATABASE}'
+);
+
+statement ok
+ATTACH '' AS ub_on (TYPE snowflake, SECRET sf_unbuildable, READ_ONLY, enable_pushdown true);
+
+statement ok
+ATTACH '' AS ub_off (TYPE snowflake, SECRET sf_unbuildable, READ_ONLY);
+
+# A DATE constant with no Snowflake form: the scan fails with the builder's error
+statement error
+SELECT count(*) FROM ub_on.TPCH_SF1.ORDERS WHERE O_ORDERDATE < 'infinity'::DATE;
+----
+Not implemented Error: Filter '(O_ORDERDATE < 'infinity'::DATE)' on column 'O_ORDERDATE' is not supported for Snowflake pushdown
+
+# The same filter with a pushable filter on another column: the scan fails, and
+# does not return the 27 rows that the pushable filter alone selects
+statement error
+SELECT count(*) FROM ub_on.TPCH_SF1.ORDERS WHERE O_ORDERKEY < 100 AND O_ORDERDATE < 'infinity'::DATE;
+----
+is not supported for Snowflake pushdown
+
+# Each run of the query fails, not only the first
+statement error
+SELECT count(*) FROM ub_on.TPCH_SF1.ORDERS WHERE O_ORDERKEY < 100 AND O_ORDERDATE < 'infinity'::DATE;
+----
+is not supported for Snowflake pushdown
+
+# The connection is still usable after the error
+query I
+SELECT count(*) FROM ub_on.TPCH_SF1.ORDERS WHERE O_ORDERKEY < 100 AND O_ORDERDATE >= DATE '1995-01-01';
+----
+14
+
+# With pushdown off, DuckDB applies the filter
+query I
+SELECT count(*) FROM ub_off.TPCH_SF1.ORDERS WHERE O_ORDERKEY < 100 AND O_ORDERDATE < 'infinity'::DATE;
+----
+27
