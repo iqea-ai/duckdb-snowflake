@@ -20,7 +20,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 env:
   # DuckDB release branch to build against. Change this when DuckDB cuts a new release branch
@@ -35,6 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           submodules: recursive
 
       - name: Install build tools
@@ -60,10 +60,19 @@ jobs:
           ./build/release/test/unittest "*snowflake_*"
           ./build/release/test/unittest "[pushdown]"
 
-      # Scheduled runs, or a manual run that asked for it: reuses one open issue so a multi-week
-      # break does not file one issue per week.
+  # The only job with a token that can write issues. It runs none of the code that the check
+  # downloads or builds, so that code never sees this token.
+  # Scheduled runs, or a manual run that asked for it: reuses one open issue so a multi-week
+  # break does not file one issue per week.
+  report-failure:
+    name: Report failure in a GitHub issue
+    needs: build-next-duckdb
+    if: always() && needs.build-next-duckdb.result == 'failure' && (github.event_name == 'schedule' || inputs.report_failure)
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
       - name: Report failure in a GitHub issue
-        if: failure() && (github.event_name == 'schedule' || inputs.report_failure)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
