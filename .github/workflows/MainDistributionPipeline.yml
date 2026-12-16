@@ -16,7 +16,7 @@ env:
   # ADBC Snowflake driver from the ADBC Driver Foundry (adbc-drivers/snowflake,
   # release line go/vX.Y.Z). The apache/arrow-adbc wheels are deprecated and lack
   # GeoArrow GEOGRAPHY/GEOMETRY support (shipped in go/v1.11.0).
-  ADBC_DRIVER_VERSION: "1.11.0"
+  ADBC_DRIVER_VERSION: "1.17.0"
   # Primary DuckDB version: matches the `duckdb` submodule pin. It gets the
   # shipped-package and Windows live-query jobs. The build job also compiles
   # against the older compatibility version (see its matrix).

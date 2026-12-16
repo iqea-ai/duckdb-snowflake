@@ -11,7 +11,7 @@
 # platform this script errors; build the driver from source or stay on the older
 # apache/arrow-adbc wheel if Intel macOS support is required.
 
-DRIVER_VERSION="1.11.0"
+DRIVER_VERSION="1.17.0"
 RELEASE_TAG="go/v${DRIVER_VERSION}"
 BASE_URL="https://github.com/adbc-drivers/snowflake/releases/download/${RELEASE_TAG}"
 
