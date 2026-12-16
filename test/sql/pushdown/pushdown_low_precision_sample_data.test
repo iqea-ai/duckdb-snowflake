@@ -1,0 +1,131 @@
+# name: test/sql/pushdown/pushdown_low_precision_sample_data.test
+# description: With use_high_precision=false, filters on NUMBER columns return the same rows with pushdown on and off
+# group: [pushdown]
+
+#
+# Read-only: needs only SNOWFLAKE_SAMPLE_DATA (SNOWFLAKE_DATABASE). With
+# use_high_precision=false the driver returns NUMBER(p,0) as BIGINT and NUMBER(p,s)
+# with s > 0 as DOUBLE, so DuckDB compares those columns with integer and DOUBLE
+# constants, and the pushed filter compares a NUMBER column with a DOUBLE literal in
+# Snowflake. Each query counts rows through an ATTACH with pushdown on and with it
+# off; both counts must equal the count that Snowflake computes on the NUMBER values.
+# use_high_precision is an option of the connection string, not of the secret.
+
+require snowflake
+
+require-env SNOWFLAKE_ACCOUNT
+
+require-env SNOWFLAKE_KEYPAIR_USER
+
+require-env SNOWFLAKE_PRIVATE_KEY_PATH
+
+require-env SNOWFLAKE_PRIVATE_KEY_PASSPHRASE
+
+require-env SNOWFLAKE_DATABASE
+
+statement ok
+ATTACH 'account={SNOWFLAKE_ACCOUNT};user={SNOWFLAKE_KEYPAIR_USER};auth_type=key_pair;private_key_file={SNOWFLAKE_PRIVATE_KEY_PATH};private_key_password={SNOWFLAKE_PRIVATE_KEY_PASSPHRASE};database={SNOWFLAKE_DATABASE};use_high_precision=false' AS lp_on (TYPE snowflake, READ_ONLY, enable_pushdown true);
+
+statement ok
+ATTACH 'account={SNOWFLAKE_ACCOUNT};user={SNOWFLAKE_KEYPAIR_USER};auth_type=key_pair;private_key_file={SNOWFLAKE_PRIVATE_KEY_PATH};private_key_password={SNOWFLAKE_PRIVATE_KEY_PASSPHRASE};database={SNOWFLAKE_DATABASE};use_high_precision=false' AS lp_off (TYPE snowflake, READ_ONLY);
+
+# The option is in effect: NUMBER(38,0) is BIGINT and NUMBER(12,2) is DOUBLE
+query TT
+SELECT typeof(S_SUPPKEY), typeof(S_ACCTBAL) FROM lp_on.TPCH_SF1.SUPPLIER LIMIT 1;
+----
+BIGINT	DOUBLE
+
+query TT
+SELECT typeof(S_SUPPKEY), typeof(S_ACCTBAL) FROM lp_off.TPCH_SF1.SUPPLIER LIMIT 1;
+----
+BIGINT	DOUBLE
+
+# The filters reach the scan of the pushdown-on attachment: a DOUBLE range, a
+# BIGINT comparison, and an optional OR filter with the OR kept above the scan
+
+query II
+EXPLAIN SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL BETWEEN -100.5 AND 100.25;
+----
+physical_plan	<REGEX>:.*Snowflake Table Scan.*Filters:.*S_ACCTBAL >= -100\.5.*S_ACCTBAL <= 100\.25.*
+
+query II
+EXPLAIN SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_SUPPKEY <= 100;
+----
+physical_plan	<REGEX>:.*Snowflake Table Scan.*Filters:.*S_SUPPKEY <= 100.*
+
+query II
+EXPLAIN SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL = 1365.79 OR S_ACCTBAL > 9999;
+----
+physical_plan	<REGEX>:.*Filter .*Snowflake Table Scan.*optional:.*S_ACCTBAL = 1365\.79.*OR.*S_ACCTBAL > 9999.*
+
+# DOUBLE column, integer constant
+query II
+SELECT (SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL > 5000), (SELECT count(*) FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL > 5000);
+----
+4593	4593
+
+query II
+SELECT (SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL < 0), (SELECT count(*) FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL < 0);
+----
+886	886
+
+# DOUBLE column, range with decimal constants
+query II
+SELECT (SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL BETWEEN -100.5 AND 100.25), (SELECT count(*) FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL BETWEEN -100.5 AND 100.25);
+----
+180	180
+
+# DOUBLE column, equality with a value that has no exact binary form
+query II
+SELECT (SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL = 5755.94), (SELECT count(*) FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL = 5755.94);
+----
+1	1
+
+query II
+SELECT (SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL = -283.84), (SELECT count(*) FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL = -283.84);
+----
+1	1
+
+query II
+SELECT (SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL = 9189.82), (SELECT count(*) FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL = 9189.82);
+----
+2	2
+
+# DOUBLE column, IN list and OR
+query II
+SELECT (SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL IN (5755.94, 4032.68, 4192.4, 0.01)), (SELECT count(*) FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL IN (5755.94, 4032.68, 4192.4, 0.01));
+----
+3	3
+
+query II
+SELECT (SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL = 1365.79 OR S_ACCTBAL > 9999), (SELECT count(*) FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL = 1365.79 OR S_ACCTBAL > 9999);
+----
+2	2
+
+# BIGINT column
+query II
+SELECT (SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_SUPPKEY <= 100), (SELECT count(*) FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_SUPPKEY <= 100);
+----
+100	100
+
+query II
+SELECT (SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_SUPPKEY IN (1, 5, 9999, 20000)), (SELECT count(*) FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_SUPPKEY IN (1, 5, 9999, 20000));
+----
+3	3
+
+# BIGINT column, decimal constant: DuckDB compares as DECIMAL or DOUBLE
+query II
+SELECT (SELECT count(*) FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_SUPPKEY < 10.5), (SELECT count(*) FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_SUPPKEY < 10.5);
+----
+10	10
+
+# The rows are the same, not only the counts
+query I
+SELECT count(*) FROM (SELECT S_SUPPKEY, S_ACCTBAL FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL BETWEEN 1000 AND 1100.5 EXCEPT SELECT S_SUPPKEY, S_ACCTBAL FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL BETWEEN 1000 AND 1100.5);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT S_SUPPKEY, S_ACCTBAL FROM lp_off.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL BETWEEN 1000 AND 1100.5 EXCEPT SELECT S_SUPPKEY, S_ACCTBAL FROM lp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL BETWEEN 1000 AND 1100.5);
+----
+0

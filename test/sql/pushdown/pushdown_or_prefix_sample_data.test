@@ -1,0 +1,238 @@
+# name: test/sql/pushdown/pushdown_or_prefix_sample_data.test
+# description: OR filters and prefix range filters (LIKE 'abc%', starts_with) return the same rows with pushdown on and off
+# group: [pushdown]
+
+#
+# Read-only: needs only SNOWFLAKE_SAMPLE_DATA (SNOWFLAKE_DATABASE). DuckDB's
+# optimizer pushes these filters into the scan in two shapes:
+# - LIKE 'abc%', starts_with, prefix and ^@ become a range on the column,
+#   (col >= 'abc') AND (col < 'abd'). For LIKE 'abc%' and starts_with the range
+#   replaces the filter: DuckDB does not apply it again. ILIKE and a LIKE with '_'
+#   push a range and keep the original filter above the scan.
+# - An OR of comparisons on one column becomes an optional filter. DuckDB keeps the
+#   OR filter above the scan. An OR with a part that is not a comparison, such as
+#   IS NULL, is not pushed. An OR of equalities on consecutive integers becomes
+#   a range that replaces the filter.
+# Each query counts rows with pushdown on and off; both counts must equal the count
+# that Snowflake computes for the same condition. query_builder.test checks the
+# SQL text of these shapes offline.
+
+require snowflake
+
+require-env SNOWFLAKE_ACCOUNT
+
+require-env SNOWFLAKE_KEYPAIR_USER
+
+require-env SNOWFLAKE_PRIVATE_KEY_PATH
+
+require-env SNOWFLAKE_PRIVATE_KEY_PASSPHRASE
+
+require-env SNOWFLAKE_DATABASE
+
+statement ok
+CREATE SECRET sf_or_prefix (
+    TYPE snowflake,
+    ACCOUNT '{SNOWFLAKE_ACCOUNT}',
+    USER '{SNOWFLAKE_KEYPAIR_USER}',
+    AUTH_TYPE 'key_pair',
+    PRIVATE_KEY_FILE '{SNOWFLAKE_PRIVATE_KEY_PATH}',
+    PRIVATE_KEY_PASSWORD '{SNOWFLAKE_PRIVATE_KEY_PASSPHRASE}',
+    DATABASE '{SNOWFLAKE_DATABASE}'
+);
+
+statement ok
+ATTACH '' AS orp_on (TYPE snowflake, SECRET sf_or_prefix, READ_ONLY, enable_pushdown true);
+
+statement ok
+ATTACH '' AS orp_off (TYPE snowflake, SECRET sf_or_prefix, READ_ONLY);
+
+# The filters reach the scan: a prefix range with no filter operator above it,
+# and an optional OR filter with the OR filter kept above the scan
+
+query II
+EXPLAIN SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME LIKE 'UNITED%';
+----
+physical_plan	<REGEX>:.*Snowflake Table Scan.*N_NAME >= 'UNITED'.*N_NAME < 'UNITEE'.*
+
+query II
+EXPLAIN SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME LIKE 'UNITED%';
+----
+physical_plan	<!REGEX>:.*Filter .*
+
+query II
+EXPLAIN SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NATIONKEY = 1 OR N_NATIONKEY > 20;
+----
+physical_plan	<REGEX>:.*Filter .*Snowflake Table Scan.*optional:.*N_NATIONKEY = 1.*OR.*N_NATIONKEY > 20.*
+
+# Prefix filters
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME LIKE 'UNITED%'), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME LIKE 'UNITED%');
+----
+2	2
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE starts_with(N_NAME, 'IND')), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE starts_with(N_NAME, 'IND'));
+----
+2	2
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME ^@ 'CH'), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME ^@ 'CH');
+----
+1	1
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE prefix(N_NAME, 'CH')), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE prefix(N_NAME, 'CH'));
+----
+1	1
+
+# A LIKE with '_': the range is pushed and the LIKE is applied again in DuckDB
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME LIKE 'UNITED_STATES'), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME LIKE 'UNITED_STATES');
+----
+1	1
+
+# ILIKE: the range covers both cases of each letter
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME ILIKE 'united%'), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME ILIKE 'united%');
+----
+2	2
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.SUPPLIER WHERE S_COMMENT ILIKE 'Blithely%'), (SELECT count(*) FROM orp_off.TPCH_SF1.SUPPLIER WHERE S_COMMENT ILIKE 'Blithely%');
+----
+39	39
+
+# NOT LIKE is not a prefix filter
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME NOT LIKE 'UNITED%'), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME NOT LIKE 'UNITED%');
+----
+23	23
+
+# Upper bounds with a different last character: 'Z' to '[', 'z' to '{', '~' to DEL,
+# and a prefix that ends in a two-byte character. The read-only sample data has no
+# value that starts with '~' or with a non-ASCII character (no value in NATION or
+# SUPPLIER has one at all), so the '~' and 'É' prefixes are checked only for 0 rows.
+# query_builder.test checks the text of those bounds offline.
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME LIKE 'Z%'), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME LIKE 'Z%');
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.SUPPLIER WHERE S_COMMENT LIKE 'z%'), (SELECT count(*) FROM orp_off.TPCH_SF1.SUPPLIER WHERE S_COMMENT LIKE 'z%');
+----
+4	4
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME LIKE 'V%'), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME LIKE 'V%');
+----
+1	1
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME LIKE '~%'), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME LIKE '~%');
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME LIKE 'É%'), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME LIKE 'É%');
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.SUPPLIER WHERE S_NAME LIKE 'Supplier#00000001%'), (SELECT count(*) FROM orp_off.TPCH_SF1.SUPPLIER WHERE S_NAME LIKE 'Supplier#00000001%');
+----
+10	10
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.SUPPLIER WHERE S_PHONE LIKE '25-%'), (SELECT count(*) FROM orp_off.TPCH_SF1.SUPPLIER WHERE S_PHONE LIKE '25-%');
+----
+373	373
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.SUPPLIER WHERE starts_with(S_COMMENT, 'blithely')), (SELECT count(*) FROM orp_off.TPCH_SF1.SUPPLIER WHERE starts_with(S_COMMENT, 'blithely'));
+----
+39	39
+
+# The rows are the same, not only the counts
+query I
+SELECT count(*) FROM (SELECT S_SUPPKEY, S_PHONE FROM orp_on.TPCH_SF1.SUPPLIER WHERE S_PHONE LIKE '25-%' EXCEPT SELECT S_SUPPKEY, S_PHONE FROM orp_off.TPCH_SF1.SUPPLIER WHERE S_PHONE LIKE '25-%');
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT S_SUPPKEY, S_PHONE FROM orp_off.TPCH_SF1.SUPPLIER WHERE S_PHONE LIKE '25-%' EXCEPT SELECT S_SUPPKEY, S_PHONE FROM orp_on.TPCH_SF1.SUPPLIER WHERE S_PHONE LIKE '25-%');
+----
+0
+
+# OR filters on one column
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NATIONKEY = 1 OR N_NATIONKEY > 20), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NATIONKEY = 1 OR N_NATIONKEY > 20);
+----
+5	5
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME = 'PERU' OR N_NAME < 'B'), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME = 'PERU' OR N_NAME < 'B');
+----
+3	3
+
+# An OR with IS NULL is not pushed: the optimizer rewrites IS NOT DISTINCT FROM NULL
+# to IS NULL, and it pushes an OR only if every part is a comparison. The whole OR
+# runs in a filter above the scan, and the scan has no pushed filter.
+query II
+EXPLAIN SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME = 'PERU' OR N_NAME IS NULL;
+----
+physical_plan	<REGEX>:.*Filter .*N_NAME IS NULL.*Snowflake Table Scan.*
+
+query II
+EXPLAIN SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME = 'PERU' OR N_NAME IS NULL;
+----
+physical_plan	<!REGEX>:.*Filters:.*
+
+query II
+EXPLAIN SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME = 'PERU' OR N_NAME IS NOT DISTINCT FROM NULL;
+----
+physical_plan	<!REGEX>:.*Filters:.*
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME = 'PERU' OR N_NAME IS NULL), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME = 'PERU' OR N_NAME IS NULL);
+----
+1	1
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME = 'PERU' OR N_NAME IS NOT DISTINCT FROM NULL), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME = 'PERU' OR N_NAME IS NOT DISTINCT FROM NULL);
+----
+1	1
+
+# Equalities on consecutive integers become a range
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NATIONKEY = 3 OR N_NATIONKEY = 4 OR N_NATIONKEY = 5), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NATIONKEY = 3 OR N_NATIONKEY = 4 OR N_NATIONKEY = 5);
+----
+3	3
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.SUPPLIER WHERE S_SUPPKEY = 7 OR S_SUPPKEY >= 9995 OR S_SUPPKEY <= 2), (SELECT count(*) FROM orp_off.TPCH_SF1.SUPPLIER WHERE S_SUPPKEY = 7 OR S_SUPPKEY >= 9995 OR S_SUPPKEY <= 2);
+----
+9	9
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL < -990 OR S_ACCTBAL > 9990), (SELECT count(*) FROM orp_off.TPCH_SF1.SUPPLIER WHERE S_ACCTBAL < -990 OR S_ACCTBAL > 9990);
+----
+15	15
+
+# OR across two columns, OR of prefixes, and an OR inside an AND
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NATIONKEY = 1 OR N_REGIONKEY = 2), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NATIONKEY = 1 OR N_REGIONKEY = 2);
+----
+6	6
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_NAME LIKE 'UNITED%' OR N_NAME LIKE 'CH%'), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_NAME LIKE 'UNITED%' OR N_NAME LIKE 'CH%');
+----
+3	3
+
+query II
+SELECT (SELECT count(*) FROM orp_on.TPCH_SF1.NATION WHERE N_REGIONKEY = 1 AND (N_NATIONKEY < 3 OR N_NATIONKEY > 20)), (SELECT count(*) FROM orp_off.TPCH_SF1.NATION WHERE N_REGIONKEY = 1 AND (N_NATIONKEY < 3 OR N_NATIONKEY > 20));
+----
+3	3

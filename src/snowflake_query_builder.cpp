@@ -1,26 +1,115 @@
 #include "snowflake_query_builder.hpp"
+
+#include <cmath>
 #include "snowflake_debug.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/parser/statement/select_statement.hpp"
-#include "duckdb/parser/query_node/select_node.hpp"
-#include "duckdb/parser/tableref/basetableref.hpp"
-#include "duckdb/parser/expression/columnref_expression.hpp"
-#include "duckdb/parser/expression/constant_expression.hpp"
-#include "duckdb/parser/expression/comparison_expression.hpp"
-#include "duckdb/parser/expression/conjunction_expression.hpp"
-#include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 
 namespace duckdb {
 namespace snowflake {
+
+//! Snowflake's reserved and limited keywords
+//! (https://docs.snowflake.com/en/sql-reference/reserved-keywords), without the
+//! eight whose only restriction is in SHOW commands (ACCOUNT, CONNECTION,
+//! DATABASE, GSCLUSTER, ISSUE, ORGANIZATION, SCHEMA, VIEW). A bare keyword in a
+//! query is a syntax error (ORDER, SELECT, ...) or a value (NULL, TRUE, FALSE)
+//! instead of a column reference.
+static bool IsSnowflakeReservedKeyword(const string &name) {
+	static const case_insensitive_set_t KEYWORDS = {"ALL",
+	                                                "ALTER",
+	                                                "AND",
+	                                                "ANY",
+	                                                "AS",
+	                                                "BETWEEN",
+	                                                "BY",
+	                                                "CASE",
+	                                                "CAST",
+	                                                "CHECK",
+	                                                "COLUMN",
+	                                                "CONNECT",
+	                                                "CONSTRAINT",
+	                                                "CREATE",
+	                                                "CROSS",
+	                                                "CURRENT",
+	                                                "CURRENT_DATE",
+	                                                "CURRENT_TIME",
+	                                                "CURRENT_TIMESTAMP",
+	                                                "CURRENT_USER",
+	                                                "DELETE",
+	                                                "DISTINCT",
+	                                                "DROP",
+	                                                "ELSE",
+	                                                "EXISTS",
+	                                                "FALSE",
+	                                                "FOLLOWING",
+	                                                "FOR",
+	                                                "FROM",
+	                                                "FULL",
+	                                                "GRANT",
+	                                                "GROUP",
+	                                                "HAVING",
+	                                                "ILIKE",
+	                                                "IN",
+	                                                "INCREMENT",
+	                                                "INNER",
+	                                                "INSERT",
+	                                                "INTERSECT",
+	                                                "INTO",
+	                                                "IS",
+	                                                "JOIN",
+	                                                "LATERAL",
+	                                                "LEFT",
+	                                                "LIKE",
+	                                                "LOCALTIME",
+	                                                "LOCALTIMESTAMP",
+	                                                "MINUS",
+	                                                "NATURAL",
+	                                                "NOT",
+	                                                "NULL",
+	                                                "OF",
+	                                                "ON",
+	                                                "OR",
+	                                                "ORDER",
+	                                                "QUALIFY",
+	                                                "REGEXP",
+	                                                "REVOKE",
+	                                                "RIGHT",
+	                                                "RLIKE",
+	                                                "ROW",
+	                                                "ROWS",
+	                                                "SAMPLE",
+	                                                "SELECT",
+	                                                "SET",
+	                                                "SOME",
+	                                                "START",
+	                                                "TABLE",
+	                                                "TABLESAMPLE",
+	                                                "THEN",
+	                                                "TO",
+	                                                "TRIGGER",
+	                                                "TRUE",
+	                                                "TRY_CAST",
+	                                                "UNION",
+	                                                "UNIQUE",
+	                                                "UPDATE",
+	                                                "USING",
+	                                                "VALUES",
+	                                                "WHEN",
+	                                                "WHENEVER",
+	                                                "WHERE",
+	                                                "WINDOW",
+	                                                "WITH"};
+	return KEYWORDS.find(name) != KEYWORDS.end();
+}
 
 string QuoteSnowflakeIdentifier(const string &name) {
 	if (name.empty()) {
@@ -32,7 +121,7 @@ string QuoteSnowflakeIdentifier(const string &name) {
 	auto is_rest_ok = [](char c) {
 		return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$';
 	};
-	bool needs_quotes = !is_first_ok(name[0]);
+	bool needs_quotes = !is_first_ok(name[0]) || IsSnowflakeReservedKeyword(name);
 	for (size_t i = 1; !needs_quotes && i < name.size(); ++i) {
 		if (!is_rest_ok(name[i])) {
 			needs_quotes = true;
@@ -114,95 +203,48 @@ static string RequoteDottedIdentifier(const string &name) {
 
 string SnowflakeQueryBuilder::BuildQuery(const string &table_name, const vector<string> &projection_columns,
                                          TableFilterSet *filter_set, const vector<string> &column_names) {
-	// Snowflake folds unquoted identifiers to uppercase. DuckDB's AST writer
-	// emits lowercase identifiers without quotes (which DuckDB itself accepts
-	// case-insensitively), so we can't trust it to produce a Snowflake-valid
-	// FROM clause. Build the FROM clause manually with Snowflake-correct
-	// quoting and substitute it into the AST output via a placeholder that
-	// DuckDB will not rewrite. Column identifiers (projection list + filter
-	// column refs) have the same problem; we route them through per-column
-	// placeholders that get substituted with QuoteSnowflakeIdentifier output
-	// after ToString().
+	// Every identifier goes through QuoteSnowflakeIdentifier: Snowflake folds
+	// unquoted identifiers to uppercase, so a lowercase or mixed-case name must be
+	// quoted to keep its exact case (issue #38).
 	auto split_parts = SplitDottedIdentifier(table_name);
 	if (split_parts.empty() || (split_parts.size() == 1 && split_parts[0].empty())) {
 		throw InvalidInputException("Invalid table name format: %s", table_name);
 	}
 
-	// Build a placeholder for every column name we will reference. Placeholders
-	// are uppercase/underscores so DuckDB's serializer leaves them alone, and
-	// distinct enough that StringUtil::Replace won't collide.
-	std::map<string, string> col_to_placeholder;
-	auto placeholder_for = [&](const string &name) -> string {
-		auto it = col_to_placeholder.find(name);
-		if (it != col_to_placeholder.end()) {
-			return it->second;
+	string sql = "SELECT ";
+	if (projection_columns.empty()) {
+		sql += "*";
+	} else {
+		for (idx_t i = 0; i < projection_columns.size(); i++) {
+			if (i > 0) {
+				sql += ", ";
+			}
+			sql += QuoteSnowflakeIdentifier(projection_columns[i]);
 		}
-		string ph = StringUtil::Format("__SF_COL_%llu__", (uint64_t)col_to_placeholder.size());
-		col_to_placeholder[name] = ph;
-		return ph;
-	};
-
-	vector<string> projection_placeholders;
-	projection_placeholders.reserve(projection_columns.size());
-	for (const auto &c : projection_columns) {
-		projection_placeholders.push_back(placeholder_for(c));
 	}
+	sql += " FROM " + RequoteDottedIdentifier(table_name);
 
-	vector<string> column_name_placeholders;
-	column_name_placeholders.reserve(column_names.size());
-	for (const auto &c : column_names) {
-		column_name_placeholders.push_back(placeholder_for(c));
-	}
-
-	// Create a SelectStatement AST
-	auto select_stmt = make_uniq<SelectStatement>();
-	auto select_node = make_uniq<SelectNode>();
-
-	// 1. Build a placeholder FROM clause; we substitute the SF-quoted form
-	//    after AST serialization. The placeholder is all-uppercase / underscores
-	//    so DuckDB will not wrap it in quotes.
-	static const string from_placeholder = "__SNOWFLAKE_FROM_PLACEHOLDER__";
-	auto table_ref = make_uniq<BaseTableRef>();
-	table_ref->SetTable(Identifier(from_placeholder));
-	select_node->from_table = std::move(table_ref);
-
-	// 2. Build the SELECT clause (projection list) with placeholder column names
-	auto projection_list = BuildProjectionList(projection_placeholders);
-	if (!projection_list.empty()) {
-		select_node->select_list = std::move(projection_list);
-	}
-	// If empty, SelectNode defaults to SELECT *
-
-	// 3. Build the WHERE clause (filters) with placeholder column names
-	auto where_expr = BuildWhereExpression(filter_set, column_name_placeholders);
-	if (where_expr) {
-		select_node->where_clause = std::move(where_expr);
-	}
-
-	// 4. Attach the select node to the statement
-	select_stmt->node = std::move(select_node);
-
-	// 5. Serialize AST to SQL string and patch in the SF-quoted FROM clause
-	string sql = select_stmt->ToString();
-	const string sf_from = RequoteDottedIdentifier(table_name);
-	sql = StringUtil::Replace(sql, from_placeholder, sf_from);
-
-	// 6. Replace each column placeholder with its Snowflake-quoted form
-	for (const auto &kv : col_to_placeholder) {
-		sql = StringUtil::Replace(sql, kv.second, QuoteSnowflakeIdentifier(kv.first));
+	auto where_condition = BuildWhereCondition(filter_set, column_names);
+	if (!where_condition.empty()) {
+		sql += " WHERE " + where_condition;
 	}
 	return sql;
 }
 
-unique_ptr<ParsedExpression> SnowflakeQueryBuilder::BuildWhereExpression(TableFilterSet *filter_set,
-                                                                         const vector<string> &column_names) {
+//! Join conditions as "(a AND b AND c)"; a single condition is returned as is.
+static string CombineConditions(const string &op, const vector<string> &conditions) {
+	if (conditions.size() == 1) {
+		return conditions[0];
+	}
+	return "(" + StringUtil::Join(conditions, " " + op + " ") + ")";
+}
+
+string SnowflakeQueryBuilder::BuildWhereCondition(TableFilterSet *filter_set, const vector<string> &column_names) {
 	if (!filter_set || !filter_set->HasFilters()) {
-		return nullptr;
+		return string();
 	}
 
-	vector<unique_ptr<ParsedExpression>> conditions;
-
-	// Transform each filter to a ParsedExpression
+	vector<string> conditions;
 	for (const auto &entry : *filter_set) {
 		idx_t column_idx = entry.GetIndex().GetIndex();
 		const auto &filter = entry.Filter();
@@ -213,9 +255,9 @@ unique_ptr<ParsedExpression> SnowflakeQueryBuilder::BuildWhereExpression(TableFi
 		}
 
 		const string &column_name = column_names[column_idx];
-		auto &expr = ExpressionFilter::GetExpressionFilter(filter, "SnowflakeQueryBuilder::BuildWhereExpression").expr;
-		auto condition = TransformFilterExpression(*expr, column_name);
-		if (condition) {
+		auto &expr = ExpressionFilter::GetExpressionFilter(filter, "SnowflakeQueryBuilder::BuildWhereCondition").expr;
+		auto condition = TransformFilterExpression(*expr, QuoteSnowflakeIdentifier(column_name));
+		if (!condition.empty()) {
 			conditions.push_back(std::move(condition));
 			continue;
 		}
@@ -230,20 +272,10 @@ unique_ptr<ParsedExpression> SnowflakeQueryBuilder::BuildWhereExpression(TableFi
 		DPRINT("Skipping internal filter on column '%s'\n", column_name.c_str());
 	}
 
-	// Combine conditions with AND
 	if (conditions.empty()) {
-		return nullptr;
-	} else if (conditions.size() == 1) {
-		return std::move(conditions[0]);
-	} else {
-		// Create AND conjunction of all conditions
-		auto result = std::move(conditions[0]);
-		for (size_t i = 1; i < conditions.size(); i++) {
-			result = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(result),
-			                                          std::move(conditions[i]));
-		}
-		return result;
+		return string();
 	}
+	return CombineConditions("AND", conditions);
 }
 
 static bool IsInternalFilterFunction(const Expression &expr) {
@@ -272,21 +304,263 @@ static bool IsColumnSubject(const Expression &expr) {
 	       expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
 }
 
-static unique_ptr<ParsedExpression> MakeColumnRef(const string &column_name) {
-	return make_uniq<ColumnRefExpression>(Identifier(column_name));
-}
-
-static unique_ptr<ParsedExpression> CombineConditions(ExpressionType type,
-                                                      vector<unique_ptr<ParsedExpression>> conditions) {
-	auto result = std::move(conditions[0]);
-	for (size_t i = 1; i < conditions.size(); i++) {
-		result = make_uniq<ConjunctionExpression>(type, std::move(result), std::move(conditions[i]));
+bool SnowflakeLiteralTypeSupported(const LogicalType &type) {
+	if (type.IsJSONType()) {
+		// Snowflake has no JSON type, and it compares VARIANT values, not their text
+		return false;
 	}
-	return result;
+	switch (type.id()) {
+	case LogicalTypeId::SQLNULL:
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::BLOB:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+		return true;
+	default:
+		// TIME_TZ, INTERVAL, UUID, GEOMETRY, nested types, ...: no Snowflake
+		// literal with the same comparison semantics
+		return false;
+	}
 }
 
-unique_ptr<ParsedExpression> SnowflakeQueryBuilder::TransformFilterExpression(const Expression &expr,
-                                                                              const string &column_name) {
+//! Quote a string as a Snowflake single-quoted literal. Returns false for a
+//! string with a NUL character: the query text is passed to the driver as a
+//! C string.
+static bool QuoteSnowflakeString(const string &str, string &out) {
+	out = "'";
+	for (char ch : str) {
+		if (ch == '\0') {
+			return false;
+		}
+		if (ch == '\'' || ch == '\\') {
+			out += ch;
+		}
+		out += ch;
+	}
+	out += "'";
+	return true;
+}
+
+//! Snowflake's DATE, TIME and TIMESTAMP types accept years 1 to 9999
+static bool SnowflakeYearInRange(int32_t year) {
+	return year >= 1 && year <= 9999;
+}
+
+//! "YYYY-MM-DD", or false if the date has no Snowflake form (infinity, BC, year > 9999)
+static bool FormatDate(date_t date, string &out) {
+	if (!Value::IsFinite(date)) {
+		return false;
+	}
+	int32_t year, month, day;
+	Date::Convert(date, year, month, day);
+	if (!SnowflakeYearInRange(year)) {
+		return false;
+	}
+	out = StringUtil::Format("%04d-%02d-%02d", year, month, day);
+	return true;
+}
+
+//! "HH:MI:SS.nnnnnnnnn" for a time of day in nanoseconds. False for 24:00:00,
+//! which DuckDB accepts and Snowflake does not.
+static bool FormatTimeOfDay(int64_t nanos, string &out) {
+	static constexpr int64_t NANOS_PER_SEC = 1000000000LL;
+	if (nanos < 0 || nanos >= 24LL * 60 * 60 * NANOS_PER_SEC) {
+		return false;
+	}
+	auto secs = nanos / NANOS_PER_SEC;
+	out = StringUtil::Format("%02d:%02d:%02d.%09d", int32_t(secs / 3600), int32_t(secs / 60 % 60), int32_t(secs % 60),
+	                         int32_t(nanos % NANOS_PER_SEC));
+	return true;
+}
+
+//! "YYYY-MM-DD HH:MI:SS.nnnnnnnnn" for a timestamp of any DuckDB precision.
+//! TIMESTAMPTZ values are UTC instants, so this is the UTC time.
+static bool FormatTimestamp(const Value &value, string &out) {
+	date_t date;
+	dtime_t time;
+	int32_t extra_nanos = 0;
+	switch (value.type().id()) {
+	case LogicalTypeId::TIMESTAMP_NS: {
+		auto ts = TimestampNSValue::Get(value);
+		if (!Value::IsFinite(ts)) {
+			return false;
+		}
+		Timestamp::Convert(ts, date, time, extra_nanos);
+		break;
+	}
+	case LogicalTypeId::TIMESTAMP_TZ_NS: {
+		auto ts = TimestampTZNSValue::Get(value);
+		if (!Value::IsFinite(ts)) {
+			return false;
+		}
+		timestamp_ns_t utc;
+		utc.value = ts.value;
+		Timestamp::Convert(utc, date, time, extra_nanos);
+		break;
+	}
+	default: {
+		// TIMESTAMP_SEC and TIMESTAMP_MS widen to microseconds without loss
+		timestamp_t ts(value.type().id() == LogicalTypeId::TIMESTAMP_TZ
+		                   ? TimestampTZValue::Get(value).value
+		                   : TimestampValue::Get(value.DefaultCastAs(LogicalType::TIMESTAMP)).value);
+		if (!Value::IsFinite(ts)) {
+			return false;
+		}
+		Timestamp::Convert(ts, date, time);
+		break;
+	}
+	}
+	string date_text, time_text;
+	if (!FormatDate(date, date_text) ||
+	    !FormatTimeOfDay(time.value * Interval::NANOS_PER_MICRO + extra_nanos, time_text)) {
+		return false;
+	}
+	out = date_text + " " + time_text;
+	return true;
+}
+
+bool RenderSnowflakeLiteral(const Value &value, string &out) {
+	auto &type = value.type();
+	if (!SnowflakeLiteralTypeSupported(type)) {
+		return false;
+	}
+	if (value.IsNull()) {
+		out = "NULL";
+		return true;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+		out = BooleanValue::Get(value) ? "TRUE" : "FALSE";
+		return true;
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::DECIMAL:
+		// A bare numeric literal: Snowflake types it as an exact NUMBER(p,s).
+		// DuckDB's DECIMAL width is at most 38, the NUMBER maximum.
+		out = value.ToString();
+		return true;
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UHUGEINT: {
+		// NUMBER holds at most 38 digits; Snowflake rejects a longer literal
+		out = value.ToString();
+		auto digits = out.size() - (out[0] == '-' ? 1 : 0);
+		return digits <= 38;
+	}
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE: {
+		auto dbl = value.GetValue<double>();
+		if (!std::isfinite(dbl)) {
+			return false;
+		}
+		// 17 significant digits round-trip a double exactly
+		out = StringUtil::Format("CAST('%.17g' AS DOUBLE)", dbl);
+		return true;
+	}
+	case LogicalTypeId::VARCHAR:
+		return QuoteSnowflakeString(StringValue::Get(value), out);
+	case LogicalTypeId::BLOB: {
+		// Hex with an explicit format, so BINARY_INPUT_FORMAT does not apply
+		auto &blob = StringValue::Get(value);
+		static const char *HEX = "0123456789ABCDEF";
+		string hex;
+		hex.reserve(blob.size() * 2);
+		for (auto ch : blob) {
+			auto byte = static_cast<uint8_t>(ch);
+			hex += HEX[byte >> 4];
+			hex += HEX[byte & 0x0F];
+		}
+		out = "TO_BINARY('" + hex + "', 'HEX')";
+		return true;
+	}
+	// Dates, times and timestamps use a conversion function with an explicit
+	// format: a CAST would parse with the session's *_INPUT_FORMAT parameters.
+	// Every time has 9 fractional digits, so nanoseconds are kept.
+	case LogicalTypeId::DATE: {
+		string text;
+		if (!FormatDate(DateValue::Get(value), text)) {
+			return false;
+		}
+		out = "TO_DATE('" + text + "', 'YYYY-MM-DD')";
+		return true;
+	}
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS: {
+		int64_t nanos = type.id() == LogicalTypeId::TIME_NS ? value.GetValueUnsafe<dtime_ns_t>().value
+		                                                    : TimeValue::Get(value).value * Interval::NANOS_PER_MICRO;
+		string text;
+		if (!FormatTimeOfDay(nanos, text)) {
+			return false;
+		}
+		out = "TO_TIME('" + text + "', 'HH24:MI:SS.FF9')";
+		return true;
+	}
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_NS: {
+		// A wall-clock time: TIMESTAMP_NTZ, not plain TIMESTAMP, whose meaning
+		// depends on TIMESTAMP_TYPE_MAPPING
+		string text;
+		if (!FormatTimestamp(value, text)) {
+			return false;
+		}
+		out = "TO_TIMESTAMP_NTZ('" + text + "', 'YYYY-MM-DD HH24:MI:SS.FF9')";
+		return true;
+	}
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS: {
+		// An instant: the UTC time with an explicit +00:00 offset. Snowflake
+		// compares TIMESTAMP_TZ and TIMESTAMP_LTZ values as instants, so the
+		// result does not depend on the session TIMEZONE.
+		string text;
+		if (!FormatTimestamp(value, text)) {
+			return false;
+		}
+		out = "TO_TIMESTAMP_TZ('" + text + " +00:00', 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')";
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+//! "(column op constant)", or an empty string if the constant has no Snowflake form
+static string MakeComparison(const string &column_sql, ExpressionType type, const Value &value) {
+	string literal;
+	if (!RenderSnowflakeLiteral(value, literal)) {
+		return string();
+	}
+	return "(" + column_sql + " " + ExpressionTypeToOperator(type) + " " + literal + ")";
+}
+
+string SnowflakeQueryBuilder::TransformFilterExpression(const Expression &expr, const string &column_sql) {
 	if (BoundComparisonExpression::IsComparison(expr)) {
 		auto &comparison = expr.Cast<BoundFunctionExpression>();
 		auto comparison_type = comparison.GetExpressionType();
@@ -299,7 +573,7 @@ unique_ptr<ParsedExpression> SnowflakeQueryBuilder::TransformFilterExpression(co
 		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
 			break;
 		default:
-			return nullptr;
+			return string();
 		}
 		auto &left = BoundComparisonExpression::Left(comparison);
 		auto &right = BoundComparisonExpression::Right(comparison);
@@ -310,59 +584,62 @@ unique_ptr<ParsedExpression> SnowflakeQueryBuilder::TransformFilterExpression(co
 			constant = left.Cast<BoundConstantExpression>();
 			comparison_type = FlipComparisonExpression(comparison_type);
 		} else {
-			return nullptr;
+			return string();
 		}
-		return make_uniq<ComparisonExpression>(comparison_type, MakeColumnRef(column_name),
-		                                       ConstantExpression::FromValue(constant->GetValue()));
+		return MakeComparison(column_sql, comparison_type, constant->GetValue());
 	}
 
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_CONJUNCTION: {
 		auto &conjunction = expr.Cast<BoundConjunctionExpression>();
 		bool is_and = conjunction.GetExpressionType() == ExpressionType::CONJUNCTION_AND;
-		vector<unique_ptr<ParsedExpression>> conditions;
+		vector<string> conditions;
 		for (auto &child : conjunction.GetChildren()) {
-			auto condition = TransformFilterExpression(*child, column_name);
-			if (condition) {
+			auto condition = TransformFilterExpression(*child, column_sql);
+			if (!condition.empty()) {
 				conditions.push_back(std::move(condition));
 			} else if (!is_and || !IsInternalOnly(*child)) {
 				// Without this child the conjunction would select other rows
-				return nullptr;
+				return string();
 			}
 		}
 		if (conditions.empty()) {
-			return nullptr;
+			return string();
 		}
-		return CombineConditions(conjunction.GetExpressionType(), std::move(conditions));
+		return CombineConditions(is_and ? "AND" : "OR", conditions);
 	}
 	case ExpressionClass::BOUND_OPERATOR: {
 		auto &op = expr.Cast<BoundOperatorExpression>();
 		auto &children = op.GetChildren();
 		if (children.empty() || !IsColumnSubject(*children[0])) {
-			return nullptr;
+			return string();
 		}
 		switch (op.GetExpressionType()) {
 		case ExpressionType::OPERATOR_IS_NULL:
+			return "(" + column_sql + " IS NULL)";
 		case ExpressionType::OPERATOR_IS_NOT_NULL:
-			return make_uniq<OperatorExpression>(op.GetExpressionType(), MakeColumnRef(column_name));
+			return "(" + column_sql + " IS NOT NULL)";
 		case ExpressionType::COMPARE_IN: {
-			// Build as: (column = val1) OR (column = val2) OR ...
-			vector<unique_ptr<ParsedExpression>> conditions;
+			// Written as: (column = val1) OR (column = val2) OR ...
+			vector<string> conditions;
 			for (idx_t i = 1; i < children.size(); i++) {
 				if (children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-					return nullptr;
+					return string();
 				}
 				auto &value = children[i]->Cast<BoundConstantExpression>().GetValue();
-				conditions.push_back(make_uniq<ComparisonExpression>(
-				    ExpressionType::COMPARE_EQUAL, MakeColumnRef(column_name), ConstantExpression::FromValue(value)));
+				auto condition = MakeComparison(column_sql, ExpressionType::COMPARE_EQUAL, value);
+				if (condition.empty()) {
+					return string();
+				}
+				conditions.push_back(std::move(condition));
 			}
 			if (conditions.empty()) {
-				return nullptr;
+				return string();
 			}
-			return CombineConditions(ExpressionType::CONJUNCTION_OR, std::move(conditions));
+			return CombineConditions("OR", conditions);
 		}
 		default:
-			return nullptr;
+			return string();
 		}
 	}
 	case ExpressionClass::BOUND_FUNCTION: {
@@ -370,47 +647,34 @@ unique_ptr<ParsedExpression> SnowflakeQueryBuilder::TransformFilterExpression(co
 		auto &function_name = func.Function().GetName();
 		if (function_name == OptionalFilterScalarFun::NAME && func.BindInfo()) {
 			auto &data = func.BindInfo()->Cast<OptionalFilterFunctionData>();
-			return data.child_filter_expr ? TransformFilterExpression(*data.child_filter_expr, column_name) : nullptr;
+			return data.child_filter_expr ? TransformFilterExpression(*data.child_filter_expr, column_sql) : string();
 		}
 		if (function_name == SelectivityOptionalFilterScalarFun::NAME && func.BindInfo()) {
 			auto &data = func.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>();
-			return data.child_filter_expr ? TransformFilterExpression(*data.child_filter_expr, column_name) : nullptr;
+			return data.child_filter_expr ? TransformFilterExpression(*data.child_filter_expr, column_sql) : string();
 		}
 		if (function_name == DynamicFilterScalarFun::NAME && func.BindInfo() && !func.GetChildren().empty()) {
 			// Runtime filter from a join: push its value once the join has set it
 			auto &data = func.BindInfo()->Cast<DynamicFilterFunctionData>();
 			if (!data.filter_data || !data.filter_data->initialized) {
-				return nullptr;
+				return string();
 			}
 			auto comparison = data.filter_data->ToExpression(*func.GetChildren()[0]);
-			return TransformFilterExpression(*comparison, column_name);
+			return TransformFilterExpression(*comparison, column_sql);
 		}
-		return nullptr;
+		return string();
 	}
 	default:
-		return nullptr;
+		return string();
 	}
-}
-
-vector<unique_ptr<ParsedExpression>>
-SnowflakeQueryBuilder::BuildProjectionList(const vector<string> &projection_columns) {
-	vector<unique_ptr<ParsedExpression>> result;
-
-	if (projection_columns.empty()) {
-		// SELECT * - return empty list, SelectNode will handle this
-		return result;
-	}
-
-	// Create ColumnRefExpression for each projected column
-	for (const auto &col : projection_columns) {
-		result.push_back(MakeColumnRef(col));
-	}
-
-	return result;
 }
 
 string RenderPushdownQueryForTest(const string &table_name, const string &projection_csv,
                                   const string &filter_eq_column) {
+	return RenderPushdownQueryForTest(table_name, projection_csv, filter_eq_column, Value("test_value"));
+}
+
+static vector<string> SplitTestProjection(const string &projection_csv) {
 	vector<string> projection_columns;
 	if (!projection_csv.empty()) {
 		auto parts = StringUtil::Split(projection_csv, ",");
@@ -421,31 +685,113 @@ string RenderPushdownQueryForTest(const string &table_name, const string &projec
 			}
 		}
 	}
+	return projection_columns;
+}
+
+//! Position of the filter column in the projection list. `caller` and
+//! `argument` name the test helper and its filter-column argument in errors.
+static idx_t FindTestFilterColumn(const vector<string> &projection_columns, const string &filter_column,
+                                  const string &caller, const string &argument) {
+	if (projection_columns.empty()) {
+		throw InvalidInputException("%s: %s requires a non-empty projection_csv", caller, argument);
+	}
+	for (idx_t i = 0; i < projection_columns.size(); ++i) {
+		if (projection_columns[i] == filter_column) {
+			return i;
+		}
+	}
+	throw InvalidInputException("%s: %s '%s' not in projection list", caller, argument, filter_column);
+}
+
+string RenderPushdownQueryForTest(const string &table_name, const string &projection_csv,
+                                  const string &filter_eq_column, const Value &filter_value) {
+	auto projection_columns = SplitTestProjection(projection_csv);
 
 	TableFilterSet filter_set;
 	TableFilterSet *filter_ptr = nullptr;
 	if (!filter_eq_column.empty()) {
-		if (projection_columns.empty()) {
-			throw InvalidInputException(
-			    "RenderPushdownQueryForTest: filter_eq_column requires a non-empty projection_csv");
+		idx_t found = FindTestFilterColumn(projection_columns, filter_eq_column, "RenderPushdownQueryForTest",
+		                                   "filter_eq_column");
+		if (filter_value.type().id() == LogicalTypeId::LIST && !filter_value.IsNull()) {
+			auto &child_type = ListType::GetChildType(filter_value.type());
+			auto column = make_uniq<BoundReferenceExpression>(child_type, 0ULL);
+			auto in_expr =
+			    ExpressionFilter::CreateInExpression(std::move(column), ListValue::GetChildren(filter_value));
+			filter_set.PushFilter(ProjectionIndex(found), make_uniq<ExpressionFilter>(std::move(in_expr)));
+		} else {
+			filter_set.PushFilter(ProjectionIndex(found), ExpressionFilter::CreateComparisonFilter(
+			                                                  ExpressionType::COMPARE_EQUAL, filter_value));
 		}
-		idx_t found = projection_columns.size();
-		for (idx_t i = 0; i < projection_columns.size(); ++i) {
-			if (projection_columns[i] == filter_eq_column) {
-				found = i;
-				break;
-			}
-		}
-		if (found == projection_columns.size()) {
-			throw InvalidInputException("RenderPushdownQueryForTest: filter_eq_column '%s' not in projection list",
-			                            filter_eq_column);
-		}
-		filter_set.PushFilter(ProjectionIndex(found), ExpressionFilter::CreateComparisonFilter(
-		                                                  ExpressionType::COMPARE_EQUAL, Value("test_value")));
 		filter_ptr = &filter_set;
 	}
 
 	return SnowflakeQueryBuilder::BuildQuery(table_name, projection_columns, filter_ptr, projection_columns);
+}
+
+//! One condition on the filter column, as the optimizer builds it
+static unique_ptr<Expression> MakeTestCondition(const string &op, const Value &value) {
+	if (StringUtil::CIEquals(op, "IS NULL") || StringUtil::CIEquals(op, "IS NOT NULL")) {
+		auto type = StringUtil::CIEquals(op, "IS NULL") ? ExpressionType::OPERATOR_IS_NULL
+		                                                : ExpressionType::OPERATOR_IS_NOT_NULL;
+		return ExpressionFilter::CreateNullCheckExpression(make_uniq<BoundReferenceExpression>(value.type(), 0ULL),
+		                                                   type);
+	}
+	ExpressionType type;
+	if (op == "=") {
+		type = ExpressionType::COMPARE_EQUAL;
+	} else if (op == "<>" || op == "!=") {
+		type = ExpressionType::COMPARE_NOTEQUAL;
+	} else if (op == "<") {
+		type = ExpressionType::COMPARE_LESSTHAN;
+	} else if (op == "<=") {
+		type = ExpressionType::COMPARE_LESSTHANOREQUALTO;
+	} else if (op == ">") {
+		type = ExpressionType::COMPARE_GREATERTHAN;
+	} else if (op == ">=") {
+		type = ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+	} else {
+		throw InvalidInputException("RenderPushdownFiltersForTest: unknown operator '%s'", op);
+	}
+	return std::move(ExpressionFilter::CreateComparisonFilter(type, value)->expr);
+}
+
+string RenderPushdownFiltersForTest(const string &table_name, const string &projection_csv, const string &filter_column,
+                                    const string &combine, const vector<string> &operators,
+                                    const vector<Value> &values) {
+	// PushFilter nests each further filter on the same column one AND level deeper,
+	// and the query builder walks that tree recursively. Limit the list length so a
+	// long list cannot exhaust the stack.
+	static constexpr idx_t MAX_TEST_CONDITIONS = 64;
+	if (operators.size() > MAX_TEST_CONDITIONS || values.size() > MAX_TEST_CONDITIONS) {
+		throw InvalidInputException("RenderPushdownFiltersForTest: at most %llu conditions are supported, got %llu",
+		                            MAX_TEST_CONDITIONS, MaxValue(operators.size(), values.size()));
+	}
+	if (operators.empty() || operators.size() != values.size()) {
+		throw InvalidInputException(
+		    "RenderPushdownFiltersForTest: operators and values must be non-empty lists of the same length");
+	}
+	bool is_or = StringUtil::CIEquals(combine, "OR");
+	if (!is_or && !StringUtil::CIEquals(combine, "AND")) {
+		throw InvalidInputException("RenderPushdownFiltersForTest: combine must be 'AND' or 'OR', not '%s'", combine);
+	}
+	auto projection_columns = SplitTestProjection(projection_csv);
+	auto column = ProjectionIndex(
+	    FindTestFilterColumn(projection_columns, filter_column, "RenderPushdownFiltersForTest", "filter_column"));
+
+	TableFilterSet filter_set;
+	if (is_or) {
+		auto disjunction = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
+		for (idx_t i = 0; i < operators.size(); i++) {
+			disjunction->GetChildrenMutable().push_back(MakeTestCondition(operators[i], values[i]));
+		}
+		filter_set.PushFilter(column, make_uniq<ExpressionFilter>(
+		                                  CreateOptionalFilterExpression(std::move(disjunction), values[0].type())));
+	} else {
+		for (idx_t i = 0; i < operators.size(); i++) {
+			filter_set.PushFilter(column, make_uniq<ExpressionFilter>(MakeTestCondition(operators[i], values[i])));
+		}
+	}
+	return SnowflakeQueryBuilder::BuildQuery(table_name, projection_columns, &filter_set, projection_columns);
 }
 
 } // namespace snowflake

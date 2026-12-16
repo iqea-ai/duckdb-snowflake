@@ -11,6 +11,7 @@
 #include "snowflake_secrets.hpp"
 #include "snowflake_settings.hpp"
 #include "snowflake_debug.hpp"
+#include "snowflake_query_builder.hpp"
 #include "duckdb/logging/logger.hpp"
 
 namespace duckdb {
@@ -211,14 +212,19 @@ TableFunction GetSnowflakeScanFunction() {
 	return snowflake_query;
 }
 
-// Filters on JSON columns stay in DuckDB: Snowflake has no JSON type, so a pushed
-// CAST(... AS "JSON") fails, and it compares VARIANT values rather than their text.
+// DuckDB pushes a filter into the scan only if this returns true for the column.
+// Otherwise the planner keeps the filter in a filter operator above the scan and
+// applies it to the rows Snowflake returns. Push only the column types whose
+// constants the query builder can write as Snowflake literals with the same
+// meaning (snowflake::SnowflakeLiteralTypeSupported). Not JSON: Snowflake has no
+// JSON type, so a pushed CAST(... AS "JSON") fails, and it compares VARIANT values
+// rather than their text. Not TIME_TZ, INTERVAL, UUID, GEOMETRY or nested types.
 static bool SnowflakeSupportsPushdownType(const FunctionData &bind_data, idx_t col_idx) {
 	auto &data = bind_data.Cast<ArrowScanFunctionData>();
 	if (col_idx >= data.all_types.size()) {
 		return true;
 	}
-	return !data.all_types[col_idx].IsJSONType();
+	return snowflake::SnowflakeLiteralTypeSupported(data.all_types[col_idx]);
 }
 
 TableFunction GetSnowflakeTableScanFunction(bool enable_pushdown) {

@@ -2,6 +2,7 @@
 #include "snowflake_arrow_utils.hpp"
 #include "snowflake_query_builder.hpp"
 #include "snowflake_client_manager.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/arrow/nanoarrow/nanoarrow.h"
@@ -640,12 +641,15 @@ void SnowflakeArrowStreamFactory::UpdatePushdownParameters(const vector<string> 
 		DPRINT("Pushdown applied:\n  Original: %s\n  Modified: %s\n", query.c_str(), modified_query.c_str());
 
 	} catch (const NotImplementedException &e) {
-		// Re-throw NotImplementedException - don't fall back in strict mode
 		throw;
 	} catch (const std::exception &e) {
-		// Fallback for other exceptions (e.g., parsing errors)
-		DPRINT("Pushdown failed: %s, using original query\n", e.what());
-		modified_query = query;
+		// No fallback to the original query. DuckDB has already removed the pushed
+		// filters from its plan and does not apply them again, and it reads the
+		// stream positionally by the projected columns. "SELECT *" with no WHERE
+		// would return rows the filters exclude.
+		throw IOException("Snowflake pushdown could not build the query for %s: %s. To use this query, disable "
+		                  "pushdown with: ATTACH '' AS name (TYPE snowflake, ..., enable_pushdown false)",
+		                  query, ErrorData(e).RawMessage());
 	}
 }
 

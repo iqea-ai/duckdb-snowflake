@@ -46,6 +46,54 @@ inline void SnowflakeRenderPushdownQueryFun(DataChunk &args, ExpressionState &st
 	    });
 }
 
+//! Test-only: as SnowflakeRenderPushdownQueryFun, with the filter constant as a
+//! fourth argument, so query_builder.test can check how each type is written as a
+//! Snowflake literal (issue #80). A LIST argument is an IN filter on its elements.
+//! Errors as a pushed scan would if the constant cannot be pushed.
+inline void SnowflakeRenderPushdownFilterFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto table = args.data[0].GetValue(row);
+		auto projection_csv = args.data[1].GetValue(row);
+		auto filter_column = args.data[2].GetValue(row);
+		if (table.IsNull() || projection_csv.IsNull() || filter_column.IsNull()) {
+			result.SetValue(row, Value(LogicalType::VARCHAR));
+			continue;
+		}
+		result.SetValue(
+		    row, Value(snowflake::RenderPushdownQueryForTest(table.ToString(), projection_csv.ToString(),
+		                                                     filter_column.ToString(), args.data[3].GetValue(row))));
+	}
+}
+
+//! Test-only: several conditions on one filter column. `operators` and
+//! `filter_values` are lists of the same length, at most 64 elements each.
+inline void SnowflakeRenderPushdownFiltersFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto table = args.data[0].GetValue(row);
+		auto projection_csv = args.data[1].GetValue(row);
+		auto filter_column = args.data[2].GetValue(row);
+		auto combine = args.data[3].GetValue(row);
+		auto operators = args.data[4].GetValue(row);
+		auto values = args.data[5].GetValue(row);
+		if (table.IsNull() || projection_csv.IsNull() || filter_column.IsNull() || combine.IsNull() ||
+		    operators.IsNull() || values.IsNull()) {
+			result.SetValue(row, Value(LogicalType::VARCHAR));
+			continue;
+		}
+		if (values.type().id() != LogicalTypeId::LIST) {
+			throw InvalidInputException("snowflake_render_pushdown_filters: filter_values must be a LIST, not %s",
+			                            values.type().ToString());
+		}
+		vector<string> operator_list;
+		for (auto &op : ListValue::GetChildren(operators)) {
+			operator_list.push_back(op.ToString());
+		}
+		result.SetValue(row, Value(snowflake::RenderPushdownFiltersForTest(
+		                         table.ToString(), projection_csv.ToString(), filter_column.ToString(),
+		                         combine.ToString(), operator_list, ListValue::GetChildren(values))));
+	}
+}
+
 //! Builds the duckdb_functions() metadata for one of our functions (issue #67).
 //! The bare RegisterFunction(ScalarFunction/TableFunction) overloads have nowhere
 //! to put this, so each function is registered through its CreateXFunctionInfo
@@ -115,6 +163,43 @@ static void LoadInternal(ExtensionLoader &loader) {
 	        "Test helper: returns the SQL the pushdown planner would send to Snowflake for a table, a "
 	        "comma-separated projection list and an optional single equality-filter column. Runs no query.",
 	        "snowflake_render_pushdown_query('DB.SCHEMA.ORDERS', 'C_CUSTKEY,C_MKTSEGMENT', '')"));
+
+	// Test-only: as snowflake_render_pushdown_query, with the filter constant as an
+	// argument. Used by query_builder.test to check literal rendering offline.
+	auto snowflake_render_pushdown_filter_function =
+	    ScalarFunction("snowflake_render_pushdown_filter",
+	                   {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::ANY},
+	                   LogicalType::VARCHAR, SnowflakeRenderPushdownFilterFun);
+	snowflake_render_pushdown_filter_function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterWithDescription<CreateScalarFunctionInfo>(
+	    loader, std::move(snowflake_render_pushdown_filter_function),
+	    SnowflakeFunctionDescription(
+	        {"table_name", "projection_csv", "filter_column", "filter_value"},
+	        "Test helper: returns the SQL the pushdown planner would send to Snowflake for an equality filter on "
+	        "filter_column with filter_value as the constant (a list value is an IN filter). Errors if the filter "
+	        "cannot be pushed. Runs no query.",
+	        "snowflake_render_pushdown_filter('DB.SCHEMA.T', 'TS', 'TS', TIMESTAMPTZ '2026-01-01 00:00:00+00')"));
+
+	// Test-only: several conditions on one column, combined as DuckDB's optimizer
+	// pushes them (AND: separate filters, as for a LIKE prefix range; OR: one
+	// optional filter, as for an OR clause). Used by query_builder.test.
+	auto snowflake_render_pushdown_filters_function =
+	    ScalarFunction("snowflake_render_pushdown_filters",
+	                   {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                    LogicalType::LIST(LogicalType::VARCHAR), LogicalType::ANY},
+	                   LogicalType::VARCHAR, SnowflakeRenderPushdownFiltersFun);
+	snowflake_render_pushdown_filters_function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	// Invalid arguments raise an InvalidInputException, which DuckDB turns into an
+	// internal error unless the function is marked as fallible
+	snowflake_render_pushdown_filters_function.SetFallible();
+	RegisterWithDescription<CreateScalarFunctionInfo>(
+	    loader, std::move(snowflake_render_pushdown_filters_function),
+	    SnowflakeFunctionDescription(
+	        {"table_name", "projection_csv", "filter_column", "combine", "operators", "filter_values"},
+	        "Test helper: returns the SQL the pushdown planner would send to Snowflake for several conditions on "
+	        "filter_column. combine is 'AND' (one filter per condition) or 'OR' (one optional filter). Errors if "
+	        "a required filter cannot be pushed. Runs no query.",
+	        "snowflake_render_pushdown_filters('DB.SCHEMA.T', 'S', 'S', 'AND', ['>=', '<'], ['abc', 'abd'])"));
 
 #ifdef ADBC_AVAILABLE
 	// Register snowflake_scan table function (only available when ADBC is

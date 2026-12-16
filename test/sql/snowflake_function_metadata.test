@@ -19,6 +19,8 @@ WHERE function_name LIKE 'snowflake%'
 ORDER BY function_name;
 ----
 snowflake_query	[query, profile]	1
+snowflake_render_pushdown_filter	[table_name, projection_csv, filter_column, filter_value]	1
+snowflake_render_pushdown_filters	[table_name, projection_csv, filter_column, combine, operators, filter_values]	1
 snowflake_render_pushdown_query	[table_name, projection_csv, filter_eq_column]	1
 snowflake_version	[]	1
 
@@ -31,7 +33,7 @@ WHERE function_name LIKE 'snowflake%'
   AND description IS NOT NULL
   AND list_contains(categories, 'snowflake');
 ----
-3
+5
 
 # Table-function examples must be full statements, not bare calls.
 

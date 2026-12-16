@@ -1,0 +1,112 @@
+# name: test/sql/pushdown/pushdown_literals_sample_data.test
+# description: Pushed string, DATE and DECIMAL constants on the TPC-H sample data match unpushed results
+# group: [pushdown]
+
+#
+# Read-only: needs only SNOWFLAKE_SAMPLE_DATA (SNOWFLAKE_DATABASE), which the PUBLIC
+# role can read. Each query counts rows through an ATTACH with pushdown on and with
+# it off; both counts must be equal to the expected count. String constants with
+# special characters are covered here. pushdown_literal_types.test covers the other
+# types on a fixture.
+
+require snowflake
+
+require-env SNOWFLAKE_ACCOUNT
+
+require-env SNOWFLAKE_KEYPAIR_USER
+
+require-env SNOWFLAKE_PRIVATE_KEY_PATH
+
+require-env SNOWFLAKE_PRIVATE_KEY_PASSPHRASE
+
+require-env SNOWFLAKE_DATABASE
+
+statement ok
+CREATE SECRET sf_lit_sample (
+    TYPE snowflake,
+    ACCOUNT '{SNOWFLAKE_ACCOUNT}',
+    USER '{SNOWFLAKE_KEYPAIR_USER}',
+    AUTH_TYPE 'key_pair',
+    PRIVATE_KEY_FILE '{SNOWFLAKE_PRIVATE_KEY_PATH}',
+    PRIVATE_KEY_PASSWORD '{SNOWFLAKE_PRIVATE_KEY_PASSPHRASE}',
+    DATABASE '{SNOWFLAKE_DATABASE}'
+);
+
+statement ok
+ATTACH '' AS lit_sd_on (TYPE snowflake, SECRET sf_lit_sample, READ_ONLY, enable_pushdown true);
+
+statement ok
+ATTACH '' AS lit_sd_off (TYPE snowflake, SECRET sf_lit_sample, READ_ONLY);
+
+# A string constant with a special character
+query II
+SELECT (SELECT count(*) FROM lit_sd_on.TPCH_SF1.NATION WHERE N_NAME = 'PER\U'), (SELECT count(*) FROM lit_sd_off.TPCH_SF1.NATION WHERE N_NAME = 'PER\U');
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM lit_sd_on.TPCH_SF1.NATION WHERE N_NAME = 'PERU'), (SELECT count(*) FROM lit_sd_off.TPCH_SF1.NATION WHERE N_NAME = 'PERU');
+----
+1	1
+
+# A string constant that ends with a special character
+query II
+SELECT (SELECT count(*) FROM lit_sd_on.TPCH_SF1.NATION WHERE N_NAME = 'PERU\'), (SELECT count(*) FROM lit_sd_off.TPCH_SF1.NATION WHERE N_NAME = 'PERU\');
+----
+0	0
+
+# An IN list with special characters and a NULL
+query II
+SELECT (SELECT count(*) FROM lit_sd_on.TPCH_SF1.NATION WHERE N_NAME IN ('PER\U', 'O''X', 'CHINA', NULL)), (SELECT count(*) FROM lit_sd_off.TPCH_SF1.NATION WHERE N_NAME IN ('PER\U', 'O''X', 'CHINA', NULL));
+----
+1	1
+
+# A range bound with a special character: PERU sorts before it
+query II
+SELECT (SELECT count(*) FROM lit_sd_on.TPCH_SF1.NATION WHERE N_NAME > 'PER\'), (SELECT count(*) FROM lit_sd_off.TPCH_SF1.NATION WHERE N_NAME > 'PER\');
+----
+6	6
+
+# LIKE with no wildcard is pushed as an equality; with a prefix, as a range
+query II
+SELECT (SELECT count(*) FROM lit_sd_on.TPCH_SF1.NATION WHERE N_NAME LIKE 'PER\U'), (SELECT count(*) FROM lit_sd_off.TPCH_SF1.NATION WHERE N_NAME LIKE 'PER\U');
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM lit_sd_on.TPCH_SF1.NATION WHERE N_NAME LIKE 'PER%'), (SELECT count(*) FROM lit_sd_off.TPCH_SF1.NATION WHERE N_NAME LIKE 'PER%');
+----
+1	1
+
+# An empty string
+query II
+SELECT (SELECT count(*) FROM lit_sd_on.TPCH_SF1.NATION WHERE N_NAME = ''), (SELECT count(*) FROM lit_sd_off.TPCH_SF1.NATION WHERE N_NAME = '');
+----
+0	0
+
+# DATE and DECIMAL constants
+query II
+SELECT (SELECT count(*) FROM lit_sd_on.TPCH_SF1.ORDERS WHERE O_ORDERDATE = DATE '1995-01-01'), (SELECT count(*) FROM lit_sd_off.TPCH_SF1.ORDERS WHERE O_ORDERDATE = DATE '1995-01-01');
+----
+611	611
+
+query II
+SELECT (SELECT count(*) FROM lit_sd_on.TPCH_SF1.ORDERS WHERE O_TOTALPRICE > 500000.5), (SELECT count(*) FROM lit_sd_off.TPCH_SF1.ORDERS WHERE O_TOTALPRICE > 500000.5);
+----
+16	16
+
+# A reserved keyword as a column name in the snowflake_query() projection wrapper
+
+query I
+SELECT "ORDER" FROM snowflake_query('SELECT 1 AS "ORDER", 2 AS X', 'sf_lit_sample');
+----
+1
+
+statement ok
+DETACH lit_sd_on;
+
+statement ok
+DETACH lit_sd_off;
+
+statement ok
+DROP SECRET sf_lit_sample;
