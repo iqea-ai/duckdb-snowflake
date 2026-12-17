@@ -11,7 +11,7 @@ set -e
 # (adbc-drivers/snowflake) with an independent release line (go/vX.Y.Z). The
 # apache/arrow-adbc wheels are deprecated and lack GeoArrow GEOGRAPHY/GEOMETRY
 # support, which shipped in go/v1.11.0.
-DRIVER_VERSION="1.11.0"
+DRIVER_VERSION="1.17.0"
 RELEASE_TAG="go/v${DRIVER_VERSION}"
 BASE_URL="https://github.com/adbc-drivers/snowflake/releases/download/${RELEASE_TAG}"
 

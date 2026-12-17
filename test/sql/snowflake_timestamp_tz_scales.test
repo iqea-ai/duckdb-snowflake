@@ -1,0 +1,99 @@
+# name: test/sql/snowflake_timestamp_tz_scales.test
+# description: TIMESTAMP_TZ values at each scale from 0 to 9 read through snowflake_query
+# group: [sql]
+
+#
+# The ADBC Snowflake driver go/v1.11.0 returned a wrong instant for a
+# TIMESTAMP_TZ column with a scale of 1, 2, 4, 5, 6, 7 or 8. Scales 0, 3 and 9
+# were correct. The driver go/v1.14.0 and later return the stored instant at
+# each scale. This test reads one instant at each scale and compares it with
+# the instant that Snowflake holds.
+#
+# The test is read-only. It selects constant expressions and needs no table.
+# From go/v1.14.0 the driver sends scales 7, 8 and 9 with nanosecond precision.
+
+require snowflake
+
+require-env SNOWFLAKE_ACCOUNT
+
+require-env SNOWFLAKE_USERNAME
+
+require-env SNOWFLAKE_PRIVATE_KEY_FILE
+
+require-env SNOWFLAKE_PRIVATE_KEY_PASSWORD_FILE
+
+require-env SNOWFLAKE_DATABASE
+
+statement ok
+CREATE SECRET sf_tz_scale_secret (
+    TYPE snowflake,
+    ACCOUNT '{SNOWFLAKE_ACCOUNT}',
+    USER '{SNOWFLAKE_USERNAME}',
+    AUTH_TYPE 'key_pair',
+    PRIVATE_KEY_FILE '{SNOWFLAKE_PRIVATE_KEY_FILE}',
+    PRIVATE_KEY_PASSWORD '{SNOWFLAKE_PRIVATE_KEY_PASSWORD_FILE}',
+    DATABASE '{SNOWFLAKE_DATABASE}',
+    WAREHOUSE 'COMPUTE_WH'
+);
+
+# 11:30:00.123456789 at +05:30 is 06:00:00.123456789 UTC. Each scale keeps
+# that number of fractional digits. The test does not load the icu extension,
+# so DuckDB prints a TIMESTAMP WITH TIME ZONE value in UTC.
+statement ok
+CREATE TEMP TABLE tz_scales AS SELECT * FROM snowflake_query('SELECT TO_TIMESTAMP_TZ(''2026-11-01 11:30:00.123456789 +05:30'', ''YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM'')::TIMESTAMP_TZ(0) AS TZ0, TO_TIMESTAMP_TZ(''2026-11-01 11:30:00.123456789 +05:30'', ''YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM'')::TIMESTAMP_TZ(1) AS TZ1, TO_TIMESTAMP_TZ(''2026-11-01 11:30:00.123456789 +05:30'', ''YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM'')::TIMESTAMP_TZ(2) AS TZ2, TO_TIMESTAMP_TZ(''2026-11-01 11:30:00.123456789 +05:30'', ''YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM'')::TIMESTAMP_TZ(3) AS TZ3, TO_TIMESTAMP_TZ(''2026-11-01 11:30:00.123456789 +05:30'', ''YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM'')::TIMESTAMP_TZ(4) AS TZ4, TO_TIMESTAMP_TZ(''2026-11-01 11:30:00.123456789 +05:30'', ''YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM'')::TIMESTAMP_TZ(5) AS TZ5, TO_TIMESTAMP_TZ(''2026-11-01 11:30:00.123456789 +05:30'', ''YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM'')::TIMESTAMP_TZ(6) AS TZ6, TO_TIMESTAMP_TZ(''2026-11-01 11:30:00.123456789 +05:30'', ''YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM'')::TIMESTAMP_TZ(7) AS TZ7, TO_TIMESTAMP_TZ(''2026-11-01 11:30:00.123456789 +05:30'', ''YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM'')::TIMESTAMP_TZ(8) AS TZ8, TO_TIMESTAMP_TZ(''2026-11-01 11:30:00.123456789 +05:30'', ''YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM'')::TIMESTAMP_TZ(9) AS TZ9', 'sf_tz_scale_secret');
+
+query T
+SELECT TZ0::VARCHAR FROM tz_scales;
+----
+2026-11-01 06:00:00+00
+
+query T
+SELECT TZ1::VARCHAR FROM tz_scales;
+----
+2026-11-01 06:00:00.1+00
+
+query T
+SELECT TZ2::VARCHAR FROM tz_scales;
+----
+2026-11-01 06:00:00.12+00
+
+query T
+SELECT TZ3::VARCHAR FROM tz_scales;
+----
+2026-11-01 06:00:00.123+00
+
+query T
+SELECT TZ4::VARCHAR FROM tz_scales;
+----
+2026-11-01 06:00:00.1234+00
+
+query T
+SELECT TZ5::VARCHAR FROM tz_scales;
+----
+2026-11-01 06:00:00.12345+00
+
+query T
+SELECT TZ6::VARCHAR FROM tz_scales;
+----
+2026-11-01 06:00:00.123456+00
+
+query T
+SELECT TZ7::VARCHAR FROM tz_scales;
+----
+2026-11-01 06:00:00.1234567+00
+
+query T
+SELECT TZ8::VARCHAR FROM tz_scales;
+----
+2026-11-01 06:00:00.12345678+00
+
+query T
+SELECT TZ9::VARCHAR FROM tz_scales;
+----
+2026-11-01 06:00:00.123456789+00
+
+# Scales 0 to 6 fit a microsecond timestamp. Scales 7 to 9 need nanoseconds.
+query TTTTTTTTTT
+SELECT typeof(TZ0), typeof(TZ1), typeof(TZ2), typeof(TZ3), typeof(TZ4), typeof(TZ5), typeof(TZ6), typeof(TZ7), typeof(TZ8), typeof(TZ9) FROM tz_scales;
+----
+TIMESTAMP WITH TIME ZONE	TIMESTAMP WITH TIME ZONE	TIMESTAMP WITH TIME ZONE	TIMESTAMP WITH TIME ZONE	TIMESTAMP WITH TIME ZONE	TIMESTAMP WITH TIME ZONE	TIMESTAMP WITH TIME ZONE	TIMESTAMPTZ_NS	TIMESTAMPTZ_NS	TIMESTAMPTZ_NS

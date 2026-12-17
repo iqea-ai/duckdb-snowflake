@@ -145,11 +145,11 @@ If you prefer to install manually, download and install the appropriate driver f
 
 | Platform | DuckDB Directory | Release Asset | Status |
 |----------|------------------|---------------|--------|
-| **Linux x86_64** | `linux_amd64` | `snowflake_linux_amd64_v1.11.0.tar.gz` | Supported |
-| **Linux ARM64** | `linux_arm64` | `snowflake_linux_arm64_v1.11.0.tar.gz` | Supported |
-| **macOS ARM64** | `osx_arm64` | `snowflake_macos_arm64_v1.11.0.tar.gz` | Supported |
+| **Linux x86_64** | `linux_amd64` | `snowflake_linux_amd64_v1.17.0.tar.gz` | Supported |
+| **Linux ARM64** | `linux_arm64` | `snowflake_linux_arm64_v1.17.0.tar.gz` | Supported |
+| **macOS ARM64** | `osx_arm64` | `snowflake_macos_arm64_v1.17.0.tar.gz` | Supported |
 | **macOS x86_64** | `osx_amd64` | - | Build from source |
-| **Windows x86_64** | `windows_amd64` | `snowflake_windows_amd64_v1.11.0.tar.gz` | Supported |
+| **Windows x86_64** | `windows_amd64` | `snowflake_windows_amd64_v1.17.0.tar.gz` | Supported |
 | **Windows ARM64** | - | - | Not available |
 
 > **Note:** The ADBC Driver Foundry ships no macOS x86_64 (Intel) or Windows ARM64 builds. On those platforms, build the driver from [source](https://github.com/adbc-drivers/snowflake) and set `SNOWFLAKE_ADBC_DRIVER_PATH` to the result.
@@ -162,7 +162,7 @@ Replace `<PLATFORM>` with your platform directory and `<ASSET>` with the release
 
 ```bash
 # 1. Download the release tarball
-curl -L -O https://github.com/adbc-drivers/snowflake/releases/download/go/v1.11.0/<ASSET>
+curl -L -O https://github.com/adbc-drivers/snowflake/releases/download/go/v1.17.0/<ASSET>
 
 # 2. Extract the driver library (libadbc_driver_snowflake.so on Linux, .dylib on macOS)
 tar xzf <ASSET>
@@ -179,25 +179,25 @@ rm <ASSET>
 
 ```bash
 # Download
-curl -L -O https://github.com/adbc-drivers/snowflake/releases/download/go/v1.11.0/snowflake_linux_amd64_v1.11.0.tar.gz
+curl -L -O https://github.com/adbc-drivers/snowflake/releases/download/go/v1.17.0/snowflake_linux_amd64_v1.17.0.tar.gz
 
 # Extract
-tar xzf snowflake_linux_amd64_v1.11.0.tar.gz
+tar xzf snowflake_linux_amd64_v1.17.0.tar.gz
 
 # Install (DuckDB <DUCKDB_VERSION>)
 mkdir -p ~/.duckdb/extensions/<DUCKDB_VERSION>/linux_amd64
 mv libadbc_driver_snowflake.so ~/.duckdb/extensions/<DUCKDB_VERSION>/linux_amd64/
 
 # Clean up
-rm snowflake_linux_amd64_v1.11.0.tar.gz
+rm snowflake_linux_amd64_v1.17.0.tar.gz
 ```
 
 #### Installation Steps - Windows
 ``` shell
 # Download and extract (tar.exe ships with Windows 10+)
-curl -L -O https://github.com/adbc-drivers/snowflake/releases/download/go/v1.11.0/snowflake_windows_amd64_v1.11.0.tar.gz
-tar -xzf snowflake_windows_amd64_v1.11.0.tar.gz
-del snowflake_windows_amd64_v1.11.0.tar.gz
+curl -L -O https://github.com/adbc-drivers/snowflake/releases/download/go/v1.17.0/snowflake_windows_amd64_v1.17.0.tar.gz
+tar -xzf snowflake_windows_amd64_v1.17.0.tar.gz
+del snowflake_windows_amd64_v1.17.0.tar.gz
 
 # Place in DuckDB extensions directory under the fixed name (DuckDB <DUCKDB_VERSION>)
 mkdir C:\Users\%USERNAME%\.duckdb\extensions\<DUCKDB_VERSION>\windows_amd64

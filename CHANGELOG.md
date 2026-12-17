@@ -16,9 +16,11 @@ Targets DuckDB **v2.0.0**.
 ### Changed
 - Snowflake `VARIANT` and `OBJECT` columns now arrive as DuckDB `JSON`, like `ARRAY` columns already did, through `snowflake_query()` and `ATTACH`. They used to arrive as `VARCHAR`, so `typeof()` and `DESCRIBE` now report `JSON`; cast with `::VARCHAR` for the old type. The text is Snowflake's own, so numbers inside a `VARIANT` keep every digit ([#78](https://github.com/iqea-ai/duckdb-snowflake/issues/78))
   - The mapping applies to top-level columns only. The extension retags top-level `VARIANT` and `OBJECT` fields of the Arrow schema and does not walk into nested fields. Today the driver sends a structured column such as `OBJECT(a VARIANT)` or `ARRAY(VARIANT)` as one top-level JSON text, so a nested `VARIANT` is part of that JSON. If the driver sends a structured column as a nested Arrow type, a `VARIANT` field inside it is not retagged and keeps the type the driver gives it
+- The pinned ADBC Snowflake driver is now `go/v1.17.0` (was `go/v1.11.0`). The install scripts, the README download links and the CI build use the new version. A `TIMESTAMP_TZ` column with a scale of 7 or 8 now arrives as `TIMESTAMPTZ_NS`; it used to arrive as `TIMESTAMP WITH TIME ZONE`. Scale 9 is `TIMESTAMPTZ_NS` as before
 
 ### Fixed
 - With `enable_pushdown true`, a filter on an `ARRAY` column of an attached table no longer fails with Snowflake error 002040 `Unsupported data type 'JSON'`. Filters on `JSON` columns now run in DuckDB; filters on other columns of the same query are still pushed ([#78](https://github.com/iqea-ai/duckdb-snowflake/issues/78))
+- A `TIMESTAMP_TZ` column with a scale of 1, 2, 4, 5, 6, 7 or 8 now returns the stored instant. This includes `TIMESTAMP_TZ(6)`. With the driver `go/v1.11.0` these scales returned a wrong instant; scales 0, 3 and 9 were correct. The repair is in the driver, so an installed driver file must be replaced: run the install script again or download `go/v1.17.0`
 
 ## [0.7.0] - 2026-10-21
 

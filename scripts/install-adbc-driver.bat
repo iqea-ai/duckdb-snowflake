@@ -8,7 +8,7 @@ REM Configuration
 REM The Snowflake driver moved from apache/arrow-adbc to adbc-drivers/snowflake
 REM (release line go/vX.Y.Z). The old wheels are deprecated and lack GeoArrow
 REM GEOGRAPHY/GEOMETRY support.
-set DRIVER_VERSION=1.11.0
+set DRIVER_VERSION=1.17.0
 set BASE_URL=https://github.com/adbc-drivers/snowflake/releases/download/go/v%DRIVER_VERSION%
 
 REM Colors for output (if supported)
